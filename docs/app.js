@@ -557,7 +557,9 @@ function viewText() {
   ta.value = S.text;
   ta.oninput = () => { S.text = ta.value; };
   main.append(ta);
-  main.append(mk('button', { class: 'btn', onclick: auswerten }, 'Auswerten'));
+  if (S.fromFoto) main.append(mk('div', { class: 'card' }, 'Stimmt der Text? Tippe hinein, um Fehler zu korrigieren oder Unsinn zu löschen.'));
+  main.append(mk('button', { class: 'btn big', onclick: auswerten }, S.fromFoto ? 'Passt so – weiter' : 'Auswerten'));
+  if (S.fromFoto) main.append(mk('button', { class: 'btn sek', onclick: () => { bilder = []; S.text = ''; S.view = 'start'; S.status = ''; render(); } }, 'Passt nicht – neues Foto'));
   main.append(mk('button', { class: 'btn sek', onclick: () => { S.view = 'start'; S.status = ''; render(); } }, 'Zurück'));
   const sb = statusBox(); if (sb) main.append(sb);
 }
