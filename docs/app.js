@@ -222,7 +222,7 @@ async function texterkennung() {
       roh += (d.text || '').length;
       teile.push(filtereErgebnis(d));
     }
-    const t = teile.join('\n\n').trim();
+    const t = bereinigeText(teile.join('\n\n')).trim();
     if (!t || t.replace(/\s/g, '').length < 25) {
       throw new Error('Text schlecht lesbar – bitte näher oder heller fotografieren oder das Foto zuschneiden.');
     }
@@ -320,29 +320,148 @@ const PRONOMEN = new Set(['es', 'das', 'dies', 'diese', 'dieser', 'dieses', 'er'
 const SIGNAL = /\b(merke|merksatz|wichtig|definition|bezeichnet man|nennt man|versteht man|heißt|heißen|regel|immer|achtung|formel|niemals|stets)\b|=|\b(ist|sind)\s+(ein|eine|einer)\b/i;
 const MONATE = 'Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember|Jahrhundert|Jh';
 
-function saetze(p) {
+/* ---------- Satz- und Wortprüfung (nur vollständige, saubere Sätze) ---------- */
+const ABK = /\b(?:z\.\s?B|d\.\s?h|u\.\s?a|u\.\s?U|bzw|ca|usw|etc|vgl|Nr|Abb|Dr|Prof|ggf|evtl|sog|inkl|bspw|v\.\s?a|v\.\s?Chr|n\.\s?Chr|o\.\s?ä|z\.\s?T|Mio|Mrd)\./g;
+const ZWEI = new Set('ab am an da du er es ei im in ja je ob so um wo zu ur öl ex'.split(' '));
+const FRAG = new Set('ge ver be zer ent emp tion ung keit heit lich isch schaft ig bar sam los'.split(' '));
+const EINHEIT = new Set('km cm mm kg mg ml dl nm hz khz mhz ph pm'.split(' '));
+const VERB = new Set(('ist sind war waren sei seien wäre wären hat haben hatte hatten wird werden wurde wurden worden kann können konnte konnten muss müssen musste ' +
+  'soll sollen sollte darf dürfen will wollen gibt geben bezeichnet bezeichnen heißt heißen entsteht entstehen bildet bilden besteht bestehen liegt liegen steht stehen ' +
+  'lebt leben dient dienen zeigt zeigen nennt nennen versteht verstehen gilt gelten bedeutet bedeuten führt führen folgt folgen bleibt bleiben macht machen ' +
+  'geht gehen kommt kommen nimmt nehmen bringt bringen hilft helfen braucht brauchen enthält enthalten stellt stellen setzt setzen sieht sehen weiß wissen ' +
+  'bewegt dreht fließt wächst wachsen strömt sinkt steigt fällt fallen läuft laufen').split(' '));
+const NOVERB = new Set('nicht jetzt zuerst sonst statt samt erst selbst meist zuletzt zuvor sehr dort hier dann also bereits'.split(' '));
+const ENDE_SCHLECHT = new Set(('der die das den dem des ein eine einer einem einen eines und oder aber von zu zum zur mit bei nach aus auf für über unter um an am im in ins ' +
+  'durch gegen ohne bis vor hinter neben zwischen wie als wenn dass weil denn sowie sowohl auch nicht sich beim vom').split(' '));
+const RAND = /^[„“"”«»‚‘'’(\[{]+|[„“"”«»‚‘'’)\]}.,;:!?…]+$/gu;
+const BEGRIFF = /^\p{Lu}[^:.!?\s]*(?:\s[^:.!?\s]+){0,3}:\s+\S+\s+\S+/u;
+
+function teilOk(p, mehrteilig) {
+  const l = p.toLowerCase(), gr = p === p.toUpperCase();
+  if (p.length === 1) return mehrteilig && gr;
+  if (p.length === 2) return ZWEI.has(l) || gr;
+  if (FRAG.has(l)) return false;
+  if (!VOKAL.test(p) && !(gr && p.length <= 5) && !EINHEIT.has(l)) return false;
+  if (/(.)\1\1/.test(l)) return false;
+  if (/\p{Ll}\p{Lu}/u.test(p)) return false;
+  if (!gr || VOKAL.test(p)) {
+    const k = l.replace(/tsch|sch|ch|ck|ph|th|ß/g, 'a').replace(/(?:st|s)$/, '');
+    if (/[^aeiouäöüy]{5,}/.test(k)) return false;
+  }
+  return true;
+}
+function wortOk(w) {
+  if (/\d/.test(w)) {
+    if (/^\d+(?:[.,:]\d+)*(?:er|ern|en|ten|ste|sten|%|°C?|km|m|cm|mm|kg|g|l|ml|s|h|min|D|€)?$/.test(w)) return true;
+    return /^(?:\p{Lu}\p{Ll}?\d*){1,5}$/u.test(w);
+  }
+  if (!/^\p{L}+(?:[-\/’']\p{L}+)*$/u.test(w)) return false;
+  const ps = w.split(/[-\/’']/);
+  return ps.every(p => teilOk(p, ps.length > 1));
+}
+// Liste der Wörter (ohne Randzeichen) oder null, wenn ein Fragment/Datensalat dabei ist
+function pruefWoerter(s) {
+  const toks = s.replace(ABK, ' ').split(/\s+/).filter(Boolean), out = [];
+  for (let i = 0; i < toks.length; i++) {
+    let w = toks[i].replace(RAND, '');
+    if (!w || /^[–—\-=+&%\/*<>]+$/.test(w)) continue;
+    if (w.endsWith('-')) {
+      const nx = (toks[i + 1] || '').replace(RAND, '');
+      if (/^(?:und|oder|bzw|sowie)$/i.test(nx)) w = w.slice(0, -1); else return null;
+      if (!w) continue;
+    }
+    if (!wortOk(w)) return null;
+    out.push(w);
+  }
+  return out;
+}
+function klammernOk(s) {
+  const c = (r) => (s.match(r) || []).length;
+  return c(/\(/g) === c(/\)/g) && c(/\[/g) === c(/\]/g) && c(/"/g) % 2 === 0 && c(/„/g) <= c(/[“”]/g);
+}
+function hatVerb(ws) {
+  return ws.some((w, i) => {
+    const l = w.toLowerCase();
+    if (VERB.has(l)) return true;
+    return i > 0 && w[0] === l[0] && l.length >= 4 && /(?:en|t|st|te|ten|et)$/.test(l) && !NOVERB.has(l) && !STOP.has(l);
+  });
+}
+const SATZ_START = /^["„“«»(]?[\p{Lu}\d]/u;
+function istGuterSatz(s) {
+  s = String(s).trim();
+  if (s.length < 15 || s.length > 220 || !SATZ_START.test(s)) return false;
+  const endet = /[.!?:]["“”«»)]*$/.test(s);
+  if (!endet && !BEGRIFF.test(s)) return false;
+  if (!klammernOk(s)) return false;
+  // grossgeschriebener Artikel mitten im Satz ohne Satzzeichen davor = zwei Satzteile zusammengerutscht
+  const tk = s.split(/\s+/);
+  for (let i = 1; i < tk.length; i++) if (/^(?:Der|Die|Das|Ein|Eine|Dem|Den|Des)$/.test(tk[i]) && !/[,;:.!?"“”„(]$/.test(tk[i - 1])) return false;
+  const ws = pruefWoerter(s);
+  if (!ws) return false;
+  const bw = ws.filter(w => /\p{L}/u.test(w));
+  if (bw.length < 4) return false;
+  if (ENDE_SCHLECHT.has(bw[bw.length - 1].toLowerCase())) return false;
+  if ((s.match(/\p{L}/gu) || []).length / s.replace(/\s/g, '').length < 0.8) return false;
+  return hatVerb(bw) || BEGRIFF.test(s);
+}
+function istUeberschrift(t) {
+  t = String(t).trim();
+  if (t.length < 3 || t.length > 60 || !SATZ_START.test(t) || !klammernOk(t)) return false;
+  const ws = pruefWoerter(t);
+  if (!ws) return false;
+  const bw = ws.filter(w => /\p{L}/u.test(w));
+  if (!bw.length || bw.length > 8 || !bw.some(w => w.replace(/[^\p{L}]/gu, '').length >= 3)) return false;
+  return !ENDE_SCHLECHT.has(bw[bw.length - 1].toLowerCase());
+}
+// Nie kuerzen: zu lange Saetze nur an Semikolons teilen, wenn alle Teile gut sind, sonst verwerfen
+function gutSaetze(s) {
+  if (s.length <= 220) return istGuterSatz(s) ? [s] : [];
+  const ps = s.split(/;\s+/), out = [];
+  if (ps.length < 2) return [];
+  for (let p of ps) {
+    p = gross(p.trim().replace(/[,;:\s]+$/, ''));
+    if (!/[.!?]["“”«»)]*$/.test(p)) p += '.';
+    if (!istGuterSatz(p)) return [];
+    out.push(p);
+  }
+  return out;
+}
+
+function saetze(p, bul) {
   p = p.replace(/\b(z\.\s?B|d\.\s?h|u\.\s?a|u\.\s?U|bzw|ca|usw|etc|vgl|Nr|Abb|Dr|Prof|ggf|evtl|sog|inkl|bspw|v\.\s?a|o\.\s?ä|z\.\s?T)\./gi, m => m.replace(/\./g, '\u0001'));
   p = p.replace(new RegExp('(\\d)\\.(?=\\d|\\s*\\p{Ll}|\\s*(?:' + MONATE + '))', 'gu'), '$1\u0001');
   const parts = p.match(/[^.!?]+(?:[.!?]+["“”«»)]*|$)/g) || [p];
-  return parts.map(s => s.replace(/\u0001/g, '.').trim()).filter(s => s.length > 1);
+  const out = parts.map(s => s.replace(/\u0001/g, '.').trim()).filter(s => s.length > 1);
+  if (bul && out.length && !/[.!?:]["“”«»)]*$/.test(out[out.length - 1])) out[out.length - 1] += '.';
+  return out;
 }
 function zerlege(roh) {
-  const t = roh.replace(/\r/g, '').replace(/\u00ad/g, '').replace(/[ \t\u00a0]+/g, ' ');
-  const units = []; let buf = '';
-  const flush = () => { if (buf) { for (const s of saetze(buf)) units.push({ t: s, kopf: false }); buf = ''; } };
+  const t = roh.replace(/\r/g, '').replace(/\u00ad/g, '').replace(/[ \t\u00a0]+/g, ' ')
+    .replace(/(\p{L})-[ \t]*\n+[ \t]*(?!(?:und|oder|bzw|sowie)\b)(\p{Ll})/gu, '$1$2')
+    .replace(/(\p{L})-[ \t]+(?!(?:und|oder|bzw|sowie)\b)(\p{Ll})/gu, '$1$2');
+  const units = []; let buf = '', bul = false;
+  const flush = () => { if (buf) { for (const s of saetze(buf, bul)) for (const g of gutSaetze(s)) units.push({ t: g, kopf: false }); } buf = ''; bul = false; };
   for (const ln of t.split('\n').map(s => s.trim())) {
     if (!ln) { flush(); continue; }
     const m = ln.match(/^(?:[-•*–·»]|\d{1,2}[.)])\s+(.+)$/);
-    if (m) { flush(); buf = m[1]; continue; }
+    if (m) { flush(); buf = m[1]; bul = true; continue; }
     const wc = ln.split(' ').length;
+    if (wc <= 3 && !pruefWoerter(ln)) continue; // Datensalat-Zeile
+    if (bul && buf && !/[.!?:,;-]$/.test(buf) && /^[\p{Lu}\d]/u.test(ln)) flush(); // Stichpunkt ohne Punkt ist hier zu Ende
     const kopf = ln.length <= 60 && wc <= 8 && /^[\p{Lu}\d]/u.test(ln) && !/[.!?,;]$/.test(ln) && (ln.endsWith(':') || !buf || /[.!?:]$/.test(buf));
-    if (kopf) { flush(); units.push({ t: ln, kopf: true }); continue; }
+    if (kopf) { flush(); if (istUeberschrift(ln)) units.push({ t: ln, kopf: true }); continue; }
     if (!buf) buf = ln;
     else if (buf.endsWith('-')) buf = /^\p{Ll}/u.test(ln) ? buf.slice(0, -1) + ln : buf + ln;
     else buf += ' ' + ln;
   }
   flush();
   return units;
+}
+// Gefilterter Text fuer die Anzeige: ein Satz pro Zeile, Ueberschriften als eigene Zeile
+function bereinigeText(roh) {
+  const out = [];
+  for (const u of zerlege(String(roh || ''))) { if (u.kopf && out.length) out.push(''); out.push(u.t); }
+  return out.join('\n');
 }
 function woerter(t) {
   const out = [], re = /\p{L}[\p{L}-]*\p{L}|\p{L}/gu; let m;
@@ -351,16 +470,8 @@ function woerter(t) {
 }
 const istNomen = (x) => { const c = x.w[0]; return !x.first && c !== c.toLowerCase() && x.w.length >= 4 && !STOP.has(x.w.toLowerCase()); };
 
-function kuerzen(s, max = 140) {
-  if (s.length <= max) return s;
-  const cut = s.slice(0, max);
-  let p = Math.max(cut.lastIndexOf(', '), cut.lastIndexOf('; '), cut.lastIndexOf(' – '));
-  if (p >= 50) return cut.slice(0, p).replace(/[,;–\s]+$/, '') + ' …';
-  p = cut.lastIndexOf(' ');
-  return cut.slice(0, p > 0 ? p : max).replace(/[,;:\s]+$/, '') + ' …';
-}
-
 function definition(t) {
+  if (/[?:]$/.test(t)) return null;
   const s = t.replace(/[.!?]+["“”«»)]*$/, '').trim();
   let term = null, def = null, m;
   if ((m = s.match(/^Als\s+(.+?)\s+bezeichnet\s+man\s+(.{6,})$/i))) { term = m[1]; def = m[2]; }
@@ -375,7 +486,7 @@ function definition(t) {
   if (def.length < 8) return null;
   const istSind = /\s(sind)\s/.test(t) && !/\s(ist)\s/.test(t);
   term = term.replace(/^(Der|Die|Das|Ein|Eine)\s/, (a) => a.toLowerCase());
-  return { term, def: gross(def), sind: istSind };
+  return { term, def: gross(def), satz: t, sind: istSind };
 }
 
 function wichtigkeit(it, freq) {
@@ -398,12 +509,15 @@ function luecke(it, freq) {
   }
   if (!cands.length) return null;
   cands.sort((a, b) => b.s - a.s);
-  const g = cands[0];
-  if (g.w.length < 2) return null;
-  const rx = new RegExp('(^|[^\\p{L}\\d])' + esc(g.w) + '(?![\\p{L}\\d])', 'giu');
-  const gapT = t.replace(rx, '$1____');
-  if (!gapT.includes('____')) return null;
-  return { t, gapT, ans: g.w.replace(/[.,]+$/, ''), zahl: g.zahl, nomen: g.nomen };
+  for (const g of cands) {
+    if (g.w.length < 2) continue;
+    // nur ganze Woerter/Zahlen ausblenden
+    const rx = new RegExp('(^|[\\s("„“«»])' + esc(g.w) + '(?=$|[\\s;:!?)"“”«»%°€]|[.,](?=$|[\\s)"“”«»]))', 'giu');
+    const gapT = t.replace(rx, '$1____');
+    if (!gapT.includes('____')) continue;
+    return { t, gapT, ans: g.w.replace(/[.,]+$/, ''), zahl: g.zahl, nomen: g.nomen };
+  }
+  return null;
 }
 
 function ablenker(g, pools) {
@@ -432,8 +546,12 @@ function analysiere(roh) {
   if (!units.length) return null;
   let titel = '', start = 0;
   if (units[0].kopf) { titel = units[0].t.replace(/[:\s]+$/, ''); start = 1; }
-  else { const w = units[0].t.split(' '); titel = w.slice(0, 6).join(' ').replace(/[.,;:!?]+$/, '') + (w.length > 6 ? ' …' : ''); }
   const items = units.slice(start).map((u, i) => ({ t: u.t, kopf: u.kopf, ws: woerter(u.t), idx: i }));
+  if (!titel) {
+    const fq = {};
+    for (const it of items) for (const x of it.ws) if (!x.first && /^\p{Lu}/u.test(x.w) && x.w.length >= 5 && !STOP.has(x.w.toLowerCase())) fq[x.w] = (fq[x.w] || 0) + 1;
+    titel = Object.keys(fq).sort((a, b) => fq[b] - fq[a] || b.length - a.length)[0] || 'Arbeitsblatt';
+  }
   const satz = items.filter(it => !it.kopf && it.ws.length >= 3);
   const freq = {};
   for (const it of items) for (const x of it.ws) { const l = x.w.toLowerCase(); if (l.length >= 4 && !STOP.has(l)) freq[l] = (freq[l] || 0) + 1; }
@@ -446,7 +564,7 @@ function analysiere(roh) {
     if (!it.kopf && it.ws.length < 3) continue;
     if (n[it.imp] >= cap[it.imp]) continue;
     n[it.imp]++;
-    stichpunkte.push({ text: kuerzen(it.t), wichtigkeit: it.imp });
+    stichpunkte.push({ text: it.t, wichtigkeit: it.imp });
   }
 
   // Definitionen
@@ -468,7 +586,7 @@ function analysiere(roh) {
 
   // Fragen
   let fragen = [];
-  for (const d of defs.slice(0, 8)) fragen.push({ typ: 'def', frage: (d.sind ? 'Was sind ' : 'Was ist ') + d.term + '?', antwort: d.def });
+  for (const d of defs.slice(0, 8)) fragen.push({ typ: 'def', frage: (d.sind ? 'Was sind ' : 'Was ist ') + d.term + '?', antwort: d.satz });
   lk.slice(0, 14).forEach((g, k) => {
     if (k % 2 === 1) {
       const ab = ablenker(g, pools);
@@ -480,8 +598,8 @@ function analysiere(roh) {
 
   // Karteikarten
   const karten = [];
-  for (const d of defs.slice(0, 10)) karten.push({ vorne: (d.sind ? 'Was sind ' : 'Was ist ') + d.term + '?', hinten: d.def, fach: 1 });
-  for (const g of lk) { if (karten.length >= 22) break; karten.push({ vorne: g.gapT, hinten: g.ans + '\n' + kuerzen(g.t, 200), fach: 1 }); }
+  for (const d of defs.slice(0, 10)) karten.push({ vorne: (d.sind ? 'Was sind ' : 'Was ist ') + d.term + '?', hinten: d.satz, fach: 1 });
+  for (const g of lk) { if (karten.length >= 22) break; karten.push({ vorne: g.gapT, hinten: g.ans + '\n' + g.t, fach: 1 }); }
 
   return { titel, stichpunkte, fragen, karten };
 }
