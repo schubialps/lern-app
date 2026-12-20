@@ -5,7 +5,7 @@ const main = $('#main');
 const KEY = 'lernapp.v1';
 const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 const S = { view: 'start', tab: 'stich', blatt: null, quiz: null, kartenIdx: -1, hinten: false,
-  text: '', busy: false, prog: 0, progLabel: '', status: '', statusArt: '' };
+  text: '', busy: false, prog: 0, progLabel: '', status: '', statusArt: '', seiten: [], sel: null, selSeite: 0, markieren: false, flash: '' };
 let blaetter = [], bilder = [], delId = null, progBar = null, progTxt = null;
 
 const mk = (tag, attrs, ...kids) => {
@@ -221,7 +221,7 @@ function leseZeilen(data) {
         sum += w.conf * l; len += l; tot++; if (w.ok) pl++;
       }
       if (!tot) continue;
-      para.push({ ws, mean: sum / len, plaus: pl / tot });
+      para.push({ ws, mean: sum / len, plaus: pl / tot, bbox: ln.bbox || null });
     }
     if (para.length) out.push(para);
   }
@@ -238,23 +238,61 @@ function bewerteSeite(paras) {
   return { conf: alln ? all / alln : 0, score: sc / 100 };
 }
 const BULLET = /^[-•*–—·»«●○■▪◦+¢©®@>]$/;
-// Strenge Stufe: nur Zeilen mit brauchbarer Konfidenz und ohne Salat
-function filtereStreng(paras) {
-  const absaetze = [];
+// Sichere Zeile: brauchbare Konfidenz, keine wackeligen Woerter, kein Salat
+function zeileSicher(ln) {
+  if (!(ln.mean >= 50 || (ln.mean >= 35 && ln.plaus >= 0.85))) return false;
+  const lw = ln.ws.filter(w => w.ok !== null && w.text.replace(/[^\p{L}\d]/gu, '').length >= 3);
+  if (lw.some(w => w.conf < 30) || lw.filter(w => w.conf < 50).length > lw.length * 0.3) return false;
+  const ws = ln.ws.filter((w, i) => w.ok !== null || (i === 0 && BULLET.test(w.text)));
+  return !!ws.length && zeileGut(ws.filter(w => w.ok !== null));
+}
+const UNSICHER = '[?] ';
+// Nichts wegwerfen: jede erkannte Zeile kommt in den Text, unsichere sind mit "[?]" markiert
+function seiteZuText(paras) {
+  const absaetze = [], ps = [];
   for (const lines of paras) {
-    const outL = [];
+    const out = [];
     for (const ln of lines) {
-      if (!(ln.mean >= 50 || (ln.mean >= 35 && ln.plaus >= 0.85))) continue;
-      // einzelne unsichere Woerter (Konfidenz < 30) oder viele wacklige Woerter: Zeile gehoert nicht in die sichere Stufe
-      const lw = ln.ws.filter(w => w.ok !== null && w.text.replace(/[^\p{L}\d]/gu, '').length >= 3);
-      if (lw.some(w => w.conf < 30) || lw.filter(w => w.conf < 50).length > lw.length * 0.3) continue;
-      const ws = ln.ws.filter((w, i) => w.ok !== null || (i === 0 && BULLET.test(w.text)));
-      if (!ws.length || !zeileGut(ws.filter(w => w.ok !== null))) continue;
-      outL.push(ws.map(w => w.text).join(' '));
+      const sicher = zeileSicher(ln), s = (sicher ? '' : UNSICHER) + ln.ws.map(w => w.text).join(' ');
+      out.push(s);
+      if (ln.bbox) ps.push({ x0: ln.bbox.x0, y0: ln.bbox.y0, x1: ln.bbox.x1, y1: ln.bbox.y1, sicher, first: s, last: s });
     }
-    if (outL.length) absaetze.push(outL.join('\n'));
+    if (out.length) absaetze.push(out.join('\n'));
   }
-  return absaetze.join('\n\n');
+  return { text: absaetze.join('\n\n'), ps };
+}
+// Zeilen aus einem zweiten Durchlauf, die im ersten fehlen, in den ersten einsortieren
+function ueberdeckt(l, andere) {
+  const b = l.bbox; if (!b) return true;
+  const fl = Math.max(1, (b.x1 - b.x0) * (b.y1 - b.y0));
+  return andere.some(o => {
+    const c = o.bbox; if (!c) return false;
+    const w = Math.min(b.x1, c.x1) - Math.max(b.x0, c.x0), h = Math.min(b.y1, c.y1) - Math.max(b.y0, c.y0);
+    return w > 0 && h > 0 && (w * h) / fl > 0.4;
+  });
+}
+function mischeFehlendes(paras, extra) {
+  const flach = paras.flat();
+  for (const lines of extra) for (const ln of lines) {
+    if (ueberdeckt(ln, flach)) continue;
+    const b = ln.bbox; let best = null, bd = Infinity;
+    for (const p of paras) {
+      const bs = p.map(x => x.bbox).filter(Boolean); if (!bs.length) continue;
+      const x0 = Math.min(...bs.map(q => q.x0)), x1 = Math.max(...bs.map(q => q.x1));
+      const y0 = Math.min(...bs.map(q => q.y0)), y1 = Math.max(...bs.map(q => q.y1));
+      if (Math.min(x1, b.x1) - Math.max(x0, b.x0) <= 0) continue;
+      const d = b.y0 > y1 ? b.y0 - y1 : b.y1 < y0 ? y0 - b.y1 : 0;
+      if (d < bd) { bd = d; best = p; }
+    }
+    if (best && bd < 3 * (b.y1 - b.y0)) {
+      let i = best.findIndex(x => x.bbox && x.bbox.y0 > b.y0); if (i < 0) i = best.length;
+      best.splice(i, 0, ln);
+    } else {
+      let i = paras.findIndex(p => p[0] && p[0].bbox && p[0].bbox.y0 > b.y0); if (i < 0) i = paras.length;
+      paras.splice(i, 0, [ln]);
+    }
+    flach.push(ln);
+  }
 }
 // Milde Stufe (Fallback): ganze Saetze/Listenzeilen mit mind. 70 % plausiblen Woertern, Endzeichen und Verb nicht noetig
 function milderText(paras) {
@@ -300,16 +338,19 @@ async function erkenneSeite(w, cv) {
   try { gr = verbessere(kopieCanvas(cv), false); } catch (e) { /* Original */ }
   let paras = leseZeilen((await w.recognize(gr, {}, { blocks: true, text: true })).data || {});
   let b = bewerteSeite(paras);
-  if (b.conf < 70) {
+  const conf = b.conf;
+  if (b.conf < 85) {
     curOff = 0.6; curSpan = 0.4;
     try {
       const bn = verbessere(kopieCanvas(cv), true);
       const p2 = leseZeilen((await w.recognize(bn, {}, { blocks: true, text: true })).data || {});
       const b2 = bewerteSeite(p2);
-      if (b2.score > b.score) { paras = p2; b = b2; }
-    } catch (e) { /* bei Fehler beim ersten Ergebnis bleiben */ }
+      // besseren Durchlauf nehmen, Fehlendes aus dem anderen ergaenzen
+      if (b2.score > b.score) { mischeFehlendes(p2, paras); paras = p2; b = b2; }
+      else mischeFehlendes(paras, p2);
+    } catch (e) { /* beim ersten Ergebnis bleiben */ }
   }
-  return { paras, conf: b.conf };
+  return { paras, conf: Math.max(conf, b.conf) };
 }
 async function texterkennung() {
   if (S.busy || !bilder.length) return;
@@ -317,26 +358,90 @@ async function texterkennung() {
   try {
     const w = await holeWorker();
     curN = bilder.length;
-    const streng = [], alle = []; let confSum = 0;
+    const teile = [], seiten = [];
     for (curIdx = 0; curIdx < curN; curIdx++) {
       setP(curIdx / curN, 'Seite ' + (curIdx + 1) + ' von ' + curN + ' wird vorbereitet …');
       const cv = await bildVorbereiten(bilder[curIdx]);
       const r = await erkenneSeite(w, cv);
-      confSum += r.conf; alle.push(...r.paras);
-      streng.push(filtereStreng(r.paras));
+      const st = seiteZuText(r.paras);
+      if (st.text) teile.push(st.text);
+      seiten.push({ cv, ps: st.ps });
     }
-    let t = bereinigeText(streng.join('\n\n')).trim();
-    const nS = zerlege(t).filter(u => !u.kopf).length;
-    if (nS < 6) {
-      const m = milderText(alle);
-      if (nS < 3 ? zeilenZahl(m) > zeilenZahl(t) : (confSum / curN < 75 && zeilenZahl(m) > 1.5 * zeilenZahl(t))) { t = m; S.hinweis = 'Der Text wurde nur teilweise sicher erkannt. Bitte prüfe ihn und korrigiere Fehler.'; }
-    }
-    if (!t || t.replace(/\s/g, '').length < 20) {
-      throw new Error('Text schlecht lesbar – bitte näher oder heller fotografieren oder das Foto zuschneiden.');
-    }
-    S.text = t; bilder = []; S.view = 'text'; S.status = ''; S.fromFoto = true;
+    const t = teile.join('\n\n').trim();
+    const nU = t.split('\n').filter(l => l.startsWith('[?]')).length;
+    const hin = [];
+    if (t.replace(/\s/g, '').length < 20) hin.push('Es wurde kaum Text erkannt. Markiere unten die Textstellen auf dem Foto, dann werden sie gezielt gelesen.');
+    if (nU) hin.push(nU + (nU === 1 ? ' Zeile ist' : ' Zeilen sind') + ' mit [?] markiert, weil unsicher gelesen. Prüfe sie, korrigiere sie oder lösche das [?].');
+    S.hinweis = hin.join(' ');
+    S.text = t; S.seiten = seiten; S.sel = null; S.selSeite = 0; S.markieren = false;
+    bilder = []; S.view = 'text'; S.status = ''; S.fromFoto = true;
   } catch (e) { S.hinweis = ""; S.status = (e && e.message) || 'Texterkennung fehlgeschlagen.'; S.statusArt = 'err'; }
   S.busy = false; render();
+}
+
+/* ---------- Fehlendes ueber das Foto ergaenzen ---------- */
+// Ausschnitt (Bruchteile 0..1 der Seite) gezielt erkennen; Rueckgabe: Zeilen
+async function erkenneAusschnitt(cv, r) {
+  const sx = Math.max(0, Math.floor(r.x0 * cv.width)), sy = Math.max(0, Math.floor(r.y0 * cv.height));
+  const sw = Math.max(8, Math.min(cv.width - sx, Math.ceil((r.x1 - r.x0) * cv.width)));
+  const sh = Math.max(8, Math.min(cv.height - sy, Math.ceil((r.y1 - r.y0) * cv.height)));
+  const f = Math.max(1, Math.min(3, 1800 / Math.max(sw, sh), 120 / sh));
+  const pad = 30, c = document.createElement('canvas');
+  c.width = Math.round(sw * f) + 2 * pad; c.height = Math.round(sh * f) + 2 * pad;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.imageSmoothingQuality = 'high'; g.drawImage(cv, sx, sy, sw, sh, pad, pad, Math.round(sw * f), Math.round(sh * f));
+  const w = await holeWorker();
+  curIdx = 0; curN = 1; curOff = 0; curSpan = 1;
+  const lauf = async (bild, psm) => {
+    await w.setParameters({ tessedit_pageseg_mode: psm });
+    return leseZeilen((await w.recognize(bild, {}, { blocks: true, text: true })).data || {});
+  };
+  let best = null, bs = -1;
+  try {
+    const vars = [[false, '6'], [true, '6'], [false, '11']];
+    for (let i = 0; i < vars.length; i++) {
+      curOff = i / vars.length; curSpan = 1 / vars.length;
+      const p = await lauf(verbessere(kopieCanvas(c), vars[i][0]), vars[i][1]);
+      const bw = bewerteSeite(p);
+      if (bw.score > bs) { bs = bw.score; best = p; }
+      if (i === 0 && bw.conf >= 80) break;
+    }
+  } finally { try { await w.setParameters({ tessedit_pageseg_mode: '3' }); } catch (e) { /* egal */ } }
+  const out = [];
+  for (const lines of (best || [])) for (const ln of lines) {
+    out.push((ln.mean < 40 || ln.plaus < 0.5 ? UNSICHER : '') + ln.ws.map(x => x.text).join(' '));
+  }
+  return out;
+}
+// Text an passender Stelle (nach Lage auf dem Foto) einfuegen; schon erkannte Zeilen im Bereich werden ersetzt
+function fuegeEin(neu, si, rect) {
+  const sp = S.seiten[si]; if (!sp || !neu.length) return 0;
+  const lines = S.text.split('\n');
+  const R = { x0: rect.x0 * sp.cv.width, y0: rect.y0 * sp.cv.height, x1: rect.x1 * sp.cv.width, y1: rect.y1 * sp.cv.height };
+  const drin = (e) => { const cx = (e.x0 + e.x1) / 2, cy = (e.y0 + e.y1) / 2; return cx >= R.x0 && cx <= R.x1 && cy >= R.y0 && cy <= R.y1; };
+  const ersetzt = []; let pos = -1;
+  for (const e of sp.ps.filter(drin)) {
+    if (e.first !== e.last) continue;
+    const i = lines.indexOf(e.first);
+    if (i >= 0) { ersetzt.push(e); if (pos < 0 || i < pos) pos = i; }
+  }
+  if (ersetzt.length) {
+    const del = new Set(ersetzt.map(e => lines.indexOf(e.first))), keep = [];
+    lines.forEach((l, i) => { if (i === pos) keep.push(...neu); else if (!del.has(i)) keep.push(l); });
+    sp.ps = sp.ps.filter(e => !ersetzt.includes(e));
+    S.text = keep.join('\n');
+  } else {
+    const sort = sp.ps.slice().sort((a, b) => a.y0 - b.y0);
+    let at = -1;
+    for (const e of sort.filter(e => e.y0 < R.y0).reverse()) { const i = lines.lastIndexOf(e.last); if (i >= 0) { at = i + 1; break; } }
+    if (at < 0) for (const e of sort.filter(e => e.y0 >= R.y0)) { const i = lines.indexOf(e.first); if (i >= 0) { at = i; break; } }
+    if (at < 0) { while (lines.length && !lines[lines.length - 1].trim()) lines.pop(); at = lines.length; }
+    lines.splice(at, 0, ...neu);
+    S.text = lines.join('\n');
+  }
+  sp.ps.push({ x0: R.x0, y0: R.y0, x1: R.x1, y1: R.y1, sicher: true, neu: true, first: neu[0], last: neu[neu.length - 1] });
+  return ersetzt.length;
 }
 
 /* ---------- Zuschneiden ---------- */
@@ -810,6 +915,92 @@ function viewStart() {
   main.append(mk('div', { class: 'hint' }, 'Gedruckter Text klappt am besten.'));
 }
 
+// Foto-Bereich im Bestaetigungsschritt: Erkanntes ansehen, fehlende Stelle markieren und gezielt lesen
+function fotoBox(ta) {
+  const si = Math.min(S.selSeite || 0, S.seiten.length - 1), sp = S.seiten[si];
+  const box = mk('div', { class: 'card' });
+  box.append(mk('b', null, 'Fehlt etwas im Text?'));
+  box.append(mk('p', { class: 'muted' }, 'Tippe auf „Stelle markieren“ und ziehe mit dem Finger oder der Maus ein Rechteck um den fehlenden Text auf dem Foto. Er wird dann gezielt gelesen und im Text ergänzt. Grün = sicher erkannt, orange = unsicher, blau = von dir ergänzt.'));
+  if (S.seiten.length > 1) box.append(mk('div', { class: 'row' }, S.seiten.map((_, i) => mk('button', { class: i === si ? 'btn' : 'btn sek', disabled: S.busy,
+    onclick: () => { S.selSeite = i; S.sel = null; render(); } }, 'Seite ' + (i + 1)))));
+  const scale = Math.min(1, 1100 / sp.cv.width), cv = mk('canvas', { class: 'foto' + (S.markieren ? ' mark' : ''), role: 'img', 'aria-label': 'Foto mit erkanntem Text' });
+  cv.width = Math.round(sp.cv.width * scale); cv.height = Math.round(sp.cv.height * scale);
+  const base = document.createElement('canvas'); base.width = cv.width; base.height = cv.height;
+  base.getContext('2d').drawImage(sp.cv, 0, 0, cv.width, cv.height);
+  const g = cv.getContext('2d');
+  const zeichne = () => {
+    g.clearRect(0, 0, cv.width, cv.height); g.drawImage(base, 0, 0);
+    g.lineWidth = 2;
+    for (const e of sp.ps) {
+      g.strokeStyle = e.neu ? '#1d4ed8' : e.sicher ? '#16a34a' : '#f97316'; g.lineWidth = e.neu ? 3 : 2;
+      g.strokeRect(e.x0 * scale, e.y0 * scale, (e.x1 - e.x0) * scale, (e.y1 - e.y0) * scale);
+    }
+    const s = S.sel;
+    if (s) {
+      g.fillStyle = 'rgba(220,38,38,.18)'; g.fillRect(s.x0 * cv.width, s.y0 * cv.height, (s.x1 - s.x0) * cv.width, (s.y1 - s.y0) * cv.height);
+      g.strokeStyle = '#dc2626'; g.lineWidth = 3; g.setLineDash([8, 5]);
+      g.strokeRect(s.x0 * cv.width, s.y0 * cv.height, (s.x1 - s.x0) * cv.width, (s.y1 - s.y0) * cv.height); g.setLineDash([]);
+    }
+  };
+  const bMark = mk('button', { class: 'btn sek', disabled: S.busy }, S.markieren ? 'Markieren beenden (Seite wieder scrollen)' : 'Stelle markieren');
+  const aktion = mk('div', { class: 'card' });
+  const zeigeAktion = () => { aktion.style.display = S.sel ? '' : 'none'; };
+  bMark.onclick = () => {
+    S.markieren = !S.markieren; cv.classList.toggle('mark', S.markieren);
+    bMark.textContent = S.markieren ? 'Markieren beenden (Seite wieder scrollen)' : 'Stelle markieren';
+  };
+  let start = null;
+  const pos = (e) => { const b = cv.getBoundingClientRect(); return { x: Math.min(1, Math.max(0, (e.clientX - b.left) / b.width)), y: Math.min(1, Math.max(0, (e.clientY - b.top) / b.height)) }; };
+  cv.onpointerdown = (e) => { if (!S.markieren || S.busy) return; start = pos(e); S.sel = { x0: start.x, y0: start.y, x1: start.x, y1: start.y }; cv.setPointerCapture(e.pointerId); e.preventDefault(); zeichne(); };
+  cv.onpointermove = (e) => {
+    if (!start) return; const p = pos(e);
+    S.sel = { x0: Math.min(start.x, p.x), y0: Math.min(start.y, p.y), x1: Math.max(start.x, p.x), y1: Math.max(start.y, p.y) };
+    zeichne(); e.preventDefault();
+  };
+  cv.onpointerup = cv.onpointercancel = () => {
+    if (!start) return; start = null;
+    const s = S.sel; if (s && ((s.x1 - s.x0) * cv.width < 12 || (s.y1 - s.y0) * cv.height < 8)) S.sel = null;
+    zeichne(); zeigeAktion();
+  };
+  box.append(cv, bMark);
+
+  const fb = mk('div', { class: 'muted', role: 'status' });
+  const eing = mk('input', { type: 'text', 'aria-label': 'Text für diese Stelle selbst eintippen', placeholder: 'oder Text für diese Stelle selbst eintippen' });
+  const setzeEin = (zeilen, ok) => {
+    const n = fuegeEin(zeilen, si, S.sel);
+    S.sel = null; S.flash = ok + (n ? ' (' + n + (n === 1 ? ' vorhandene Zeile ersetzt)' : ' vorhandene Zeilen ersetzt)') : '');
+    render();
+  };
+  const bErk = mk('button', { class: 'btn', disabled: S.busy, onclick: async () => {
+    if (S.busy || !S.sel) return;
+    S.busy = true; setP(0, 'Ausschnitt wird gelesen …'); render();
+    // render() hat die Elemente neu gebaut; Auswahl bleibt in S.sel
+    try {
+      const zeilen = await erkenneAusschnitt(sp.cv, S.sel);
+      S.busy = false;
+      if (!zeilen.length) { S.status = 'In dieser Stelle wurde kein Text erkannt. Markiere sie größer oder tippe den Text unten selbst ein.'; S.statusArt = 'err'; render(); return; }
+      S.status = ''; setzeEin(zeilen, 'Ergänzt: ' + zeilen.length + (zeilen.length === 1 ? ' Zeile.' : ' Zeilen.'));
+    } catch (e) { S.busy = false; S.status = (e && e.message) || 'Das Lesen der Stelle hat nicht geklappt.'; S.statusArt = 'err'; render(); }
+  } }, 'Diese Stelle lesen und einfügen');
+  const bEin = mk('button', { class: 'btn sek', disabled: S.busy, onclick: () => {
+    const t = eing.value.trim(); if (!t || !S.sel) return;
+    setzeEin(t.split('\n').map(x => x.trim()).filter(Boolean), 'Dein Text wurde eingefügt.');
+  } }, 'Eigenen Text hier einfügen');
+  const bWeg = mk('button', { class: 'btn sek', disabled: S.busy, onclick: () => { S.sel = null; zeichne(); zeigeAktion(); } }, 'Markierung entfernen');
+  aktion.append(mk('b', null, 'Markierte Stelle'), bErk, eing, bEin, bWeg);
+  zeigeAktion();
+  box.append(aktion);
+  if (S.busy) {
+    progBar = mk('div', { class: 'bar' }); progBar.style.width = Math.round(S.prog * 100) + '%';
+    progTxt = mk('div', { class: 'muted', role: 'status' }, S.progLabel);
+    box.append(mk('div', null, progTxt, mk('div', { class: 'prog' }, progBar)));
+  }
+  if (S.flash) { box.append(mk('div', { class: 'note', role: 'status' }, S.flash)); S.flash = ''; }
+  box.append(fb);
+  zeichne();
+  return box;
+}
+
 function viewText() {
   main.append(mk('h2', null, S.fromFoto ? 'Erkannter Text' : 'Text einfügen'));
   if (S.fromFoto && S.hinweis) main.append(mk('div', { class: 'note', role: 'status' }, S.hinweis));
@@ -818,18 +1009,19 @@ function viewText() {
   ta.value = S.text;
   ta.oninput = () => { S.text = ta.value; };
   main.append(ta);
-  if (S.fromFoto) main.append(mk('div', { class: 'card' }, 'Stimmt der Text? Tippe hinein, um Fehler zu korrigieren oder Unsinn zu löschen.'));
+  if (S.fromFoto) main.append(mk('div', { class: 'card' }, 'Stimmt der Text? Tippe hinein, um Fehler zu korrigieren, Unsinn zu löschen oder selbst etwas zu ergänzen. Zeilen mit [?] sind unsicher gelesen.'));
+  if (S.fromFoto && S.seiten.length) main.append(fotoBox(ta));
   main.append(mk('button', { class: 'btn big', onclick: auswerten }, S.fromFoto ? 'Passt so – weiter' : 'Auswerten'));
-  if (S.fromFoto) main.append(mk('button', { class: 'btn sek', onclick: () => { bilder = []; S.text = ''; S.view = 'start'; S.status = ''; render(); } }, 'Passt nicht – neues Foto'));
+  if (S.fromFoto) main.append(mk('button', { class: 'btn sek', onclick: () => { bilder = []; S.text = ''; S.seiten = []; S.sel = null; S.view = 'start'; S.status = ''; render(); } }, 'Passt nicht – neues Foto'));
   main.append(mk('button', { class: 'btn sek', onclick: () => { S.view = 'start'; S.status = ''; render(); } }, 'Zurück'));
   const sb = statusBox(); if (sb) main.append(sb);
 }
 function auswerten() {
-  const r = analysiere(S.text);
+  const r = analysiere(S.text.replace(/^[ \t]*\[\?\][ \t]*/gm, ''));
   if (!r || (!r.stichpunkte.length && !r.fragen.length)) { S.status = 'Aus diesem Text konnte nichts erstellt werden. Bitte mehr oder vollständigere Sätze eingeben.'; S.statusArt = 'err'; render(); return; }
   const b = { id: Date.now().toString(36), datum: new Date().toISOString(), titel: r.titel, stichpunkte: r.stichpunkte, fragen: r.fragen, karteikarten: r.karten, best: null };
   blaetter.unshift(b);
-  S.status = ''; speichern();
+  S.status = ''; S.seiten = []; S.sel = null; speichern();
   oeffne(b);
 }
 

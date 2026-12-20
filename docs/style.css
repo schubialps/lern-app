@@ -65,3 +65,5 @@ nav button[aria-current=true]{color:var(--pri);background:var(--prisoft)}
 .tipps ul{margin:6px 0 0;padding-left:20px;font-size:14px;color:var(--muted)}
 .thumbs span{cursor:pointer}
 
+.foto{width:100%;height:auto;border-radius:10px;display:block;background:#000;touch-action:pan-y;margin:8px 0}
+.foto.mark{touch-action:none;cursor:crosshair;outline:3px solid var(--pri)}
