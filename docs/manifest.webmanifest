@@ -1,0 +1,16 @@
+{
+  "name": "Lern-App",
+  "short_name": "Lern-App",
+  "description": "Arbeitsblatt fotografieren, Stichpunkte, Quiz und Karteikarten. Kostenlos, ohne Anmeldung.",
+  "lang": "de",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4f6fb",
+  "theme_color": "#1d4ed8",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

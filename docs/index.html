@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Lern-App</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Lern-App: Arbeitsblatt fotografieren, Stichpunkte, Quiz und Karteikarten. Kostenlos, ohne Anmeldung.">
+<meta name="theme-color" content="#1d4ed8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Lern-App">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+<header><h1>Lern-App</h1></header>
+<main id="main"></main>
+</div>
+<nav><div id="nav"></div></nav>
+<input type="file" id="cam" class="vh" accept="image/*" capture="environment" aria-label="Foto aufnehmen">
+<input type="file" id="gal" class="vh" accept="image/*" multiple aria-label="Fotos aus Galerie wählen">
+<script src="app.js"></script>
+</body>
+</html>
