@@ -34,35 +34,102 @@ function speichern() {
 }
 
 /* ---------- Bild vorbereiten ---------- */
-function bildVorbereiten(file, max = 2000) {
+async function ladeBitmap(file) {
+  if (window.createImageBitmap) {
+    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch (e) { /* Fallback */ }
+  }
   return new Promise((ok, fail) => {
     const url = URL.createObjectURL(file), img = new Image();
-    img.onload = () => {
-      const f = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-      const c = document.createElement('canvas');
-      c.width = Math.max(1, Math.round(img.naturalWidth * f)); c.height = Math.max(1, Math.round(img.naturalHeight * f));
-      const g = c.getContext('2d', { willReadFrequently: true });
-      g.drawImage(img, 0, 0, c.width, c.height);
-      URL.revokeObjectURL(url);
-      try {
-        const d = g.getImageData(0, 0, c.width, c.height), p = d.data, hist = new Uint32Array(256);
-        for (let i = 0; i < p.length; i += 4) { const y = (p[i] * 0.299 + p[i + 1] * 0.587 + p[i + 2] * 0.114) | 0; p[i] = y; hist[y]++; }
-        const total = c.width * c.height;
-        let lo = 0, acc = 0; while (lo < 255 && acc + hist[lo] < total * 0.01) { acc += hist[lo]; lo++; }
-        let hi = 255; acc = 0; while (hi > 0 && acc + hist[hi] < total * 0.01) { acc += hist[hi]; hi--; }
-        if (hi - lo < 30) { lo = 0; hi = 255; }
-        const sc = 255 / (hi - lo);
-        for (let i = 0; i < p.length; i += 4) { let v = (p[i] - lo) * sc; v = v < 0 ? 0 : v > 255 ? 255 : v; p[i] = p[i + 1] = p[i + 2] = v; }
-        g.putImageData(d, 0, 0);
-      } catch (e) { /* ohne Kontrast weiter */ }
-      c.toBlob(b => b ? ok(b) : fail(new Error('Bild konnte nicht umgewandelt werden.')), 'image/png');
-    };
+    img.onload = () => { URL.revokeObjectURL(url); ok(img); };
     img.onerror = () => { URL.revokeObjectURL(url); fail(new Error('Bild konnte nicht gelesen werden.')); };
     img.src = url;
   });
 }
+const bmpW = (b) => b.naturalWidth || b.width, bmpH = (b) => b.naturalHeight || b.height;
+// Bild um rot * 90 Grad gedreht auf ein Canvas zeichnen, lange Seite auf max begrenzen (kein Hochskalieren, wenn up = false)
+function gedrehtCanvas(bmp, rot, max, up) {
+  const w = bmpW(bmp), h = bmpH(bmp), q = rot % 2 === 1;
+  const W = q ? h : w, H = q ? w : h;
+  let f = max / Math.max(W, H); if (!up) f = Math.min(1, f);
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(W * f)); c.height = Math.max(1, Math.round(H * f));
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high';
+  g.translate(c.width / 2, c.height / 2); g.rotate(rot * Math.PI / 2);
+  g.scale(f, f); g.drawImage(bmp, -w / 2, -h / 2);
+  return c;
+}
+// Integralbild-Mittelwerte (Fenster-Radius r) fuer Float32-Graubild
+function lokalMittel(gray, W, H, r) {
+  const I = new Float64Array((W + 1) * (H + 1));
+  for (let y = 0; y < H; y++) {
+    let row = 0;
+    for (let x = 0; x < W; x++) { row += gray[y * W + x]; I[(y + 1) * (W + 1) + x + 1] = I[y * (W + 1) + x + 1] + row; }
+  }
+  const out = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const y0 = Math.max(0, y - r), y1 = Math.min(H, y + r + 1);
+    for (let x = 0; x < W; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(W, x + r + 1);
+      const s = I[y1 * (W + 1) + x1] - I[y0 * (W + 1) + x1] - I[y1 * (W + 1) + x0] + I[y0 * (W + 1) + x0];
+      out[y * W + x] = s / ((x1 - x0) * (y1 - y0));
+    }
+  }
+  return out;
+}
+// Graustufen, Hintergrundausgleich (Schatten), adaptive Binarisierung -> schwarzer Text auf weissem Grund
+function verbessere(c) {
+  const W = c.width, H = c.height, g = c.getContext('2d', { willReadFrequently: true });
+  const d = g.getImageData(0, 0, W, H), p = d.data, n = W * H;
+  const gray = new Float32Array(n);
+  for (let i = 0, j = 0; j < n; i += 4, j++) gray[j] = p[i] * 0.299 + p[i + 1] * 0.587 + p[i + 2] * 0.114;
+  // Hintergrund = grosses lokales Mittel (Fenster ca. 1/12 der langen Seite); Division gleicht Schatten aus
+  const rBg = Math.max(15, Math.round(Math.max(W, H) / 24));
+  const bg = lokalMittel(gray, W, H, rBg);
+  const norm = new Float32Array(n);
+  for (let j = 0; j < n; j++) { let v = gray[j] / Math.max(bg[j], 1) * 200; norm[j] = v > 255 ? 255 : v; }
+  // Bradley/Sauvola-artige Schwelle auf dem ausgeglichenen Bild
+  const rT = Math.max(8, Math.round(Math.max(W, H) / 150));
+  const mu = lokalMittel(norm, W, H, rT);
+  const sq = new Float32Array(n); for (let j = 0; j < n; j++) sq[j] = norm[j] * norm[j];
+  const mu2 = lokalMittel(sq, W, H, rT);
+  const k = 0.2, R = 128;
+  for (let j = 0, i = 0; j < n; j++, i += 4) {
+    const sd = Math.sqrt(Math.max(0, mu2[j] - mu[j] * mu[j]));
+    const th = mu[j] * (1 + k * (sd / R - 1));
+    const v = (norm[j] > th && norm[j] > 90) || sd < 6 && norm[j] > 120 ? 255 : 0;
+    p[i] = p[i + 1] = p[i + 2] = v; p[i + 3] = 255;
+  }
+  g.putImageData(d, 0, 0);
+  return c;
+}
+// item = { file, rot, crop: {x,y,w,h} relativ zum gedrehten Bild oder null }
+async function bildVorbereiten(item) {
+  const bmp = await ladeBitmap(item.file);
+  const full = gedrehtCanvas(bmp, item.rot || 0, 4000, false);
+  let src = full;
+  const cr = item.crop;
+  if (cr && (cr.w < 0.995 || cr.h < 0.995)) {
+    const sx = Math.round(cr.x * full.width), sy = Math.round(cr.y * full.height);
+    const sw = Math.max(8, Math.round(cr.w * full.width)), sh = Math.max(8, Math.round(cr.h * full.height));
+    src = document.createElement('canvas'); src.width = sw; src.height = sh;
+    src.getContext('2d').drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
+  }
+  // Zielgroesse: lange Seite ca. 2800 px (Text gross genug), hoechstens 2x hochskalieren
+  const long = Math.max(src.width, src.height);
+  const f = Math.min(2, Math.max(0.1, 2800 / long));
+  const out = document.createElement('canvas');
+  out.width = Math.max(1, Math.round(src.width * f)); out.height = Math.max(1, Math.round(src.height * f));
+  const og = out.getContext('2d', { willReadFrequently: true });
+  og.imageSmoothingQuality = 'high'; og.drawImage(src, 0, 0, out.width, out.height);
+  if (bmp.close) bmp.close();
+  try { verbessere(out); } catch (e) { /* ohne Binarisierung weiter */ }
+  return out;
+}
 
 /* ---------- Texterkennung ---------- */
+const LANG_PATH = 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/deu@1.0.0/4.0.0_best_int';
+let worker = null, workerP = null, curIdx = 0, curN = 1;
 function ladeTesseract() {
   if (window.Tesseract) return Promise.resolve();
   return new Promise((ok, fail) => {
@@ -78,31 +145,168 @@ function setP(p, label) {
   if (progBar) progBar.style.width = Math.round(p * 100) + '%';
   if (progTxt) progTxt.textContent = label;
 }
+function logger(m) {
+  if (!m) return;
+  if (m.status === 'recognizing text') { const p = (curIdx + (m.progress || 0)) / curN; setP(p, 'Text wird erkannt … ' + Math.round(p * 100) + ' %'); }
+  else if (/load|initiali/i.test(m.status || '')) setP(S.prog, 'Sprachdaten werden geladen …');
+}
+function holeWorker() {
+  if (!workerP) {
+    workerP = (async () => {
+      await ladeTesseract();
+      const opts = { logger, langPath: LANG_PATH };
+      let w;
+      try { w = await window.Tesseract.createWorker('deu', 1, opts); }
+      catch (e) { w = await window.Tesseract.createWorker('deu', 1, { logger }); }
+      await w.setParameters({ tessedit_pageseg_mode: '3', preserve_interword_spaces: '1' });
+      worker = w; return w;
+    })();
+    workerP.catch(() => { workerP = null; });
+  }
+  return workerP;
+}
+// Zeilen aus Tesseract-Ergebnis (v5: data.blocks -> paragraphs -> lines -> words)
+function zeilenAusErgebnis(data) {
+  const abs = [];
+  if (data && Array.isArray(data.blocks)) {
+    for (const b of data.blocks) for (const p of (b.paragraphs || [])) abs.push((p.lines || []));
+  } else if (data && Array.isArray(data.lines)) abs.push(data.lines);
+  return abs;
+}
+const VOKAL = /[aeiouäöüyAEIOUÄÖÜY]/;
+function zeileGut(ws) {
+  if (!ws.length) return false;
+  const txt = ws.map(w => w.text).join(' ');
+  const nonSp = txt.replace(/\s/g, '');
+  if (nonSp.length < 2) return false;
+  const buch = (nonSp.match(/\p{L}/gu) || []).length, ziff = (nonSp.match(/\d/g) || []).length;
+  if ((buch + ziff) / nonSp.length < 0.65) return false;
+  if (buch === 0 && ziff < 3) return false;
+  if (buch >= 3 && !VOKAL.test(txt)) return false;
+  const kurz = ws.filter(w => w.text.replace(/[^\p{L}\d]/gu, '').length <= 2).length;
+  if (ws.length >= 3 && kurz / ws.length > 0.6) return false;
+  if (ws.length === 1 && nonSp.length <= 2) return false;
+  if (/(.)\1{3,}/.test(txt) && ws.length < 3) return false;
+  // Gross-/Kleinschreibung mitten im Wort wie "aXbQ" deutet auf Salat
+  const wirr = ws.filter(w => /\p{Ll}\p{Lu}\p{Ll}/u.test(w.text)).length;
+  if (wirr / ws.length > 0.4) return false;
+  return true;
+}
+function filtereErgebnis(data) {
+  const absaetze = [];
+  for (const lines of zeilenAusErgebnis(data)) {
+    const outL = [];
+    for (const ln of lines) {
+      const ws = (ln.words || []).filter(w => w && typeof w.text === 'string' && w.text.trim() && (w.confidence == null || w.confidence >= 60));
+      if (!ws.length) continue;
+      const mean = ws.reduce((a, w) => a + (w.confidence == null ? 100 : w.confidence), 0) / ws.length;
+      if (mean < 65 || !zeileGut(ws)) continue;
+      outL.push(ws.map(w => w.text.trim()).join(' '));
+    }
+    if (outL.length) absaetze.push(outL.join('\n'));
+  }
+  return absaetze.join('\n\n');
+}
 async function texterkennung() {
   if (S.busy || !bilder.length) return;
   S.busy = true; S.status = ''; setP(0, 'Texterkennung wird geladen …'); render();
-  let worker = null;
   try {
-    await ladeTesseract();
-    const n = bilder.length; let idx = 0;
-    worker = await window.Tesseract.createWorker('deu', 1, { logger: (m) => {
-      if (!m) return;
-      if (m.status === 'recognizing text') { const p = (idx + (m.progress || 0)) / n; setP(p, 'Text wird erkannt … ' + Math.round(p * 100) + ' %'); }
-      else if (/load|initiali/i.test(m.status || '')) setP(S.prog, 'Sprachdaten werden geladen …');
-    } });
-    const teile = [];
-    for (idx = 0; idx < n; idx++) {
-      setP(idx / n, 'Seite ' + (idx + 1) + ' von ' + n + ' wird vorbereitet …');
-      const blob = await bildVorbereiten(bilder[idx]);
-      const r = await worker.recognize(blob);
-      teile.push((r && r.data && r.data.text) || '');
+    const w = await holeWorker();
+    curN = bilder.length;
+    const teile = []; let roh = 0;
+    for (curIdx = 0; curIdx < curN; curIdx++) {
+      setP(curIdx / curN, 'Seite ' + (curIdx + 1) + ' von ' + curN + ' wird vorbereitet …');
+      const cv = await bildVorbereiten(bilder[curIdx]);
+      const r = await w.recognize(cv, {}, { blocks: true, text: true });
+      const d = (r && r.data) || {};
+      roh += (d.text || '').length;
+      teile.push(filtereErgebnis(d));
     }
     const t = teile.join('\n\n').trim();
-    if (!t) throw new Error('Es wurde kein Text erkannt. Bitte ein schärferes, gerade fotografiertes Foto probieren.');
+    if (!t || t.replace(/\s/g, '').length < 25) {
+      throw new Error('Text schlecht lesbar – bitte näher oder heller fotografieren oder das Foto zuschneiden.');
+    }
     S.text = t; bilder = []; S.view = 'text'; S.status = ''; S.fromFoto = true;
   } catch (e) { S.status = (e && e.message) || 'Texterkennung fehlgeschlagen.'; S.statusArt = 'err'; }
-  if (worker) { try { await worker.terminate(); } catch (e) { /* egal */ } }
   S.busy = false; render();
+}
+
+/* ---------- Zuschneiden ---------- */
+let cropItem = null, cropBmp = null, cropRect = null, cropCv = null, cropDrag = null;
+async function cropStart(item) {
+  cropItem = item; cropBmp = null;
+  try { cropBmp = await ladeBitmap(item.file); }
+  catch (e) { cropItem = null; S.status = 'Bild konnte nicht gelesen werden.'; S.statusArt = 'err'; S.view = 'start'; render(); return; }
+  cropRect = item.crop ? Object.assign({}, item.crop) : { x: 0, y: 0, w: 1, h: 1 };
+  S.view = 'crop'; render();
+}
+function cropZeichne() {
+  if (!cropCv || !cropBmp) return;
+  const cv = cropCv, g = cv.getContext('2d');
+  const base = cv._base; g.clearRect(0, 0, cv.width, cv.height); g.drawImage(base, 0, 0);
+  const r = cropRect, x = r.x * cv.width, y = r.y * cv.height, w = r.w * cv.width, h = r.h * cv.height;
+  g.fillStyle = 'rgba(0,0,0,.55)';
+  g.fillRect(0, 0, cv.width, y); g.fillRect(0, y + h, cv.width, cv.height - y - h);
+  g.fillRect(0, y, x, h); g.fillRect(x + w, y, cv.width - x - w, h);
+  g.strokeStyle = '#fff'; g.lineWidth = 2; g.strokeRect(x, y, w, h);
+  g.fillStyle = '#1d4ed8'; g.strokeStyle = '#fff';
+  for (const [hx, hy] of [[x, y], [x + w, y], [x, y + h], [x + w, y + h], [x + w / 2, y], [x + w / 2, y + h], [x, y + h / 2], [x + w, y + h / 2]]) {
+    g.beginPath(); g.arc(hx, hy, 11, 0, 7); g.fill(); g.lineWidth = 2; g.stroke();
+  }
+}
+function cropBaue() {
+  const cv = mk('canvas', { class: 'crop' }), base = gedrehtCanvas(cropBmp, cropItem.rot || 0, 900, false);
+  cv.width = base.width; cv.height = base.height; cv._base = base; cropCv = cv;
+  const pos = (e) => { const b = cv.getBoundingClientRect(); return { x: (e.clientX - b.left) / b.width, y: (e.clientY - b.top) / b.height, s: b.width / cv.width }; };
+  const MIN = 0.08;
+  cv.onpointerdown = (e) => {
+    const p = pos(e), r = cropRect, tol = 26 / (cv.width * p.s) ; const tolY = 26 / (cv.height * p.s);
+    const nah = (a, b, t) => Math.abs(a - b) <= t;
+    const L = nah(p.x, r.x, tol), R = nah(p.x, r.x + r.w, tol), T = nah(p.y, r.y, tolY), B = nah(p.y, r.y + r.h, tolY);
+    const inX = p.x > r.x - tol && p.x < r.x + r.w + tol, inY = p.y > r.y - tolY && p.y < r.y + r.h + tolY;
+    let mode = null;
+    if ((L || R) && (T || B)) mode = (L ? 'l' : 'r') + (T ? 't' : 'b');
+    else if ((L || R) && inY) mode = L ? 'l' : 'r';
+    else if ((T || B) && inX) mode = T ? 't' : 'b';
+    else if (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h) mode = 'm';
+    if (!mode) return;
+    cropDrag = { mode, p, r: Object.assign({}, r) }; cv.setPointerCapture(e.pointerId); e.preventDefault();
+  };
+  cv.onpointermove = (e) => {
+    if (!cropDrag) return;
+    const p = pos(e), o = cropDrag.r, m = cropDrag.mode, dx = p.x - cropDrag.p.x, dy = p.y - cropDrag.p.y;
+    let x0 = o.x, y0 = o.y, x1 = o.x + o.w, y1 = o.y + o.h;
+    const cl = (v) => Math.min(1, Math.max(0, v));
+    if (m === 'm') {
+      const nx = Math.min(1 - o.w, Math.max(0, o.x + dx)), ny = Math.min(1 - o.h, Math.max(0, o.y + dy));
+      x0 = nx; x1 = nx + o.w; y0 = ny; y1 = ny + o.h;
+    } else {
+      if (m.includes('l')) x0 = Math.min(cl(o.x + dx), x1 - MIN);
+      if (m.includes('r')) x1 = Math.max(cl(o.x + o.w + dx), x0 + MIN);
+      if (m.includes('t')) y0 = Math.min(cl(o.y + dy), y1 - MIN);
+      if (m.includes('b')) y1 = Math.max(cl(o.y + o.h + dy), y0 + MIN);
+    }
+    cropRect = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }; cropZeichne(); e.preventDefault();
+  };
+  cv.onpointerup = cv.onpointercancel = () => { cropDrag = null; };
+  cropZeichne();
+  return cv;
+}
+function cropFertig() {
+  const full = cropRect.w > 0.99 && cropRect.h > 0.99;
+  cropItem.crop = full ? null : Object.assign({}, cropRect);
+  if (!bilder.includes(cropItem)) bilder.push(cropItem);
+  cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; S.status = ''; render();
+}
+function viewCrop() {
+  main.append(mk('h2', null, 'Foto zuschneiden'));
+  main.append(mk('p', { class: 'muted' }, 'Ziehe den Rahmen so, dass nur das Blatt mit Text drin ist (ohne Tischrand und Hände).'));
+  main.append(mk('div', { class: 'cropwrap' }, cropBaue()));
+  main.append(mk('div', { class: 'row2' },
+    mk('button', { class: 'btn sek', onclick: () => { cropRect = { x: 0, y: 0, w: 1, h: 1 }; cropZeichne(); } }, 'Ganzes Bild'),
+    mk('button', { class: 'btn sek', onclick: () => { cropItem.rot = ((cropItem.rot || 0) + 1) % 4; cropRect = { x: 0, y: 0, w: 1, h: 1 }; render(); } }, 'Drehen 90°')));
+  main.append(mk('button', { class: 'btn', onclick: cropFertig }, 'Fertig'));
+  main.append(mk('button', { class: 'btn sek', onclick: () => { cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; render(); } }, 'Abbrechen'));
 }
 
 /* ---------- Auswertung (regelbasiert) ---------- */
@@ -281,7 +485,6 @@ function analysiere(roh) {
 
   return { titel, stichpunkte, fragen, karten };
 }
-window.__lern = { analysiere };
 
 /* ---------- Antwort prüfen ---------- */
 const norm = (s) => String(s).toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss').replace(/[^a-z0-9]/g, '');
@@ -315,6 +518,7 @@ function render() {
   main.replaceChildren(); progBar = progTxt = null;
   setNav();
   if (S.view === 'start') viewStart();
+  else if (S.view === 'crop' && cropItem) viewCrop();
   else if (S.view === 'text') viewText();
   else if (S.view === 'verlauf') viewVerlauf();
   else if (S.blatt) viewBlatt();
@@ -325,11 +529,14 @@ const statusBox = () => S.status ? mk('div', { class: S.statusArt === 'err' ? 'e
 function viewStart() {
   const dis = S.busy;
   main.append(mk('p', { class: 'muted' }, 'Mach ein Foto von deinem Arbeitsblatt oder Heft. Die App liest den Text und erstellt Stichpunkte, Quizfragen und Karteikarten. Alles läuft auf deinem Handy, kostenlos und ohne Anmeldung.'));
+  main.append(mk('div', { class: 'card tipps' }, mk('b', null, 'Tipps für ein gutes Foto'), mk('ul', null,
+    mk('li', null, 'Gerade von oben fotografieren, nicht schräg.'), mk('li', null, 'Gutes, gleichmäßiges Licht, kein Schatten auf dem Blatt.'),
+    mk('li', null, 'Das Blatt soll das Bild füllen; scharf und nicht verwackelt.'))));
   main.append(mk('button', { class: 'btn big', disabled: dis, onclick: () => $('#cam').click() }, 'Foto aufnehmen'));
   main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => $('#gal').click() }, 'Aus Galerie wählen'));
   main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => { S.view = 'text'; S.text = ''; S.status = ''; S.fromFoto = false; render(); } }, 'Text einfügen'));
   if (bilder.length) {
-    main.append(mk('div', { class: 'thumbs' }, bilder.map((b, i) => mk('span', null, 'Seite ' + (i + 1)))));
+    main.append(mk('div', { class: 'thumbs' }, bilder.map((b, i) => mk('span', { onclick: () => { if (!S.busy) cropStart(b); } }, 'Seite ' + (i + 1) + ' (ändern)'))));
     main.append(mk('button', { class: 'btn', disabled: dis, onclick: texterkennung }, dis ? 'Läuft …' : 'Text erkennen'));
     main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => { bilder = []; S.status = ''; render(); } }, 'Fotos verwerfen'));
   }
@@ -340,7 +547,7 @@ function viewStart() {
       mk('div', { class: 'muted' }, 'Das kann je nach Handy eine Weile dauern. Beim ersten Mal werden Sprachdaten geladen.')));
   }
   const sb = statusBox(); if (sb) main.append(sb);
-  main.append(mk('div', { class: 'hint' }, 'Funktioniert am besten mit gedrucktem Text, gut beleuchtet und gerade fotografiert.'));
+  main.append(mk('div', { class: 'hint' }, 'Gedruckter Text klappt am besten.'));
 }
 
 function viewText() {
@@ -497,8 +704,10 @@ function tabKarten(b) {
 /* ---------- Start ---------- */
 function dateien(e) {
   const fs = [...e.target.files].filter(f => !f.type || f.type.startsWith('image/')); e.target.value = '';
-  for (const f of fs) if (bilder.length < 8) bilder.push(f);
-  S.view = 'start'; S.status = ''; render();
+  S.status = '';
+  if (!fs.length) { render(); return; }
+  if (bilder.length >= 8) { S.status = 'Maximal 8 Seiten.'; S.statusArt = 'err'; render(); return; }
+  cropStart({ file: fs[0], rot: 0, crop: null });
 }
 $('#cam').addEventListener('change', dateien);
 $('#gal').addEventListener('change', dateien);
