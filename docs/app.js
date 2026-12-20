@@ -610,7 +610,7 @@ function tabStich(b) {
   if (!b.stichpunkte.length) main.append(mk('div', { class: 'card' }, 'Keine Stichpunkte vorhanden.'));
   for (const w of ['hoch', 'mittel', 'niedrig']) {
     const l = b.stichpunkte.filter(s => s.wichtigkeit === w);
-    if (l.length) main.append(mk('h3', { class: 'gh ' + w }, N[w]), l.map(s => mk('div', { class: 'sp ' + w }, s.text)));
+    if (l.length) main.append(mk('h3', { class: 'gh ' + w }, N[w]), ...l.map(s => mk('div', { class: 'sp ' + w }, s.text)));
   }
 }
 
