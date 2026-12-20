@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lern-App - Anmelden</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header><h1>Lern-App</h1></header>
+<main>
+  <form class="card" id="f">
+    <p>Bitte gib das Passwort ein.</p>
+    <input type="password" id="pw" placeholder="Passwort" autocomplete="current-password" autofocus required
+      style="width:100%;padding:12px;border:2px solid #e5e7eb;border-radius:10px;font:inherit">
+    <button class="btn" type="submit" id="go">Anmelden</button>
+    <div id="fb"></div>
+  </form>
+</main>
+<script>
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  const go = document.getElementById('go'), fb = document.getElementById('fb');
+  go.disabled = true; fb.textContent = '';
+  try {
+    const r = await fetch('/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passwort: document.getElementById('pw').value }) });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok) { location.href = '/'; return; }
+    fb.className = 'fehler'; fb.textContent = d.fehler || 'Anmeldung fehlgeschlagen.';
+  } catch (err) {
+    fb.className = 'fehler'; fb.textContent = 'Server nicht erreichbar.';
+  }
+  go.disabled = false;
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "name": "lern-app",
+  "version": "1.0.0",
+  "description": "Lern-App: Arbeitsblatt fotografieren, Stichpunkte, Quiz und Karteikarten mit Claude",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.60.0",
+    "dotenv": "^16.4.0",
+    "express": "^4.21.0"
+  }
+}

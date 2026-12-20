@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Lern-App</title>
+<meta name="claude:search" content="Lern-App fürs Handy: Arbeitsblatt fotografieren, Claude erstellt daraus Stichpunkte nach Wichtigkeit, Quizfragen mit Punkten und Karteikarten. Karteikarten lernst du im Leitner-System, alle Arbeitsblätter werden im Verlauf gespeichert.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#f4f6fb,#0e1320);--card:light-dark(#fff,#171e30);--ink:light-dark(#101935,#e8ecf8);
+--muted:light-dark(#5a6482,#9aa4c4);--line:light-dark(#d9deec,#2a3350);
+--pri:light-dark(#1d4ed8,#7aa2ff);--onpri:light-dark(#fff,#0a1024);--prisoft:light-dark(#e3ebff,#1c2a52);
+--hoch:light-dark(#c2410c,#ff9a63);--hochbg:light-dark(#fff0e6,#3a2217);
+--mittel:light-dark(#8a6a00,#f0c84a);--mittelbg:light-dark(#fff7d6,#33290d);
+--niedrig:light-dark(#0f7a4a,#5fd39b);--niedrigbg:light-dark(#e3f6ec,#12301f);
+--bad:light-dark(#b42318,#ff8a80);--badbg:light-dark(#fde8e6,#3b1a18);}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;justify-content:center}
+#app{width:100%;max-width:360px;min-height:100vh;display:flex;flex-direction:column;padding:0 14px}
+header{padding:16px 0 8px}
+h1{margin:0;font-size:22px;color:var(--pri);letter-spacing:-.2px}
+h2{margin:14px 0 8px;font-size:18px}
+h3{margin:0 0 8px;font-size:17px}
+main{flex:1;padding-bottom:84px}
+.muted{color:var(--muted);font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
+button{font:inherit;min-height:44px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:8px 14px;cursor:pointer}
+button:focus-visible,input:focus-visible,textarea:focus-visible,label.drop:focus-within{outline:3px solid var(--pri);outline-offset:2px}
+button:disabled{opacity:.5;cursor:default}
+.btn{width:100%;background:var(--pri);color:var(--onpri);border-color:var(--pri);font-weight:600;margin-top:8px}
+.btn.sek{background:var(--card);color:var(--pri);border-color:var(--pri)}
+button.bad,.btn.bad{background:var(--badbg);color:var(--bad);border-color:var(--bad)}
+button.good,.btn.good{background:var(--niedrigbg);color:var(--niedrig);border-color:var(--niedrig)}
+.drop{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:6px;min-height:200px;border:2px dashed var(--pri);background:var(--prisoft);border-radius:18px;padding:18px;cursor:pointer;color:var(--ink)}
+.drop.off{opacity:.5;cursor:default;border-color:var(--line)}
+.drop b{font-size:19px;color:var(--pri)}
+.drop input{position:absolute;opacity:0;width:1px;height:1px}
+.thumbs{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.thumbs span{background:var(--prisoft);color:var(--pri);border-radius:8px;padding:4px 10px;font-size:14px}
+.note{background:var(--mittelbg);color:var(--mittel);border-radius:10px;padding:10px 12px;margin:10px 0;font-size:14px}
+.err{background:var(--badbg);color:var(--bad);border-radius:10px;padding:10px 12px;margin:10px 0;font-size:14px}
+.sp{border-left:5px solid;border-radius:8px;padding:9px 12px;margin:6px 0}
+.sp.hoch{border-color:var(--hoch);background:var(--hochbg)}
+.sp.mittel{border-color:var(--mittel);background:var(--mittelbg)}
+.sp.niedrig{border-color:var(--niedrig);background:var(--niedrigbg)}
+.gh{margin:16px 0 4px;font-size:16px}
+.gh.hoch{color:var(--hoch)}.gh.mittel{color:var(--mittel)}.gh.niedrig{color:var(--niedrig)}
+.opt{display:block;width:100%;text-align:left;margin:6px 0}
+.opt.richtig{background:var(--niedrigbg);border-color:var(--niedrig);color:var(--niedrig)}
+.opt.falsch{background:var(--badbg);border-color:var(--bad);color:var(--bad)}
+textarea{width:100%;min-height:90px;font:inherit;font-size:16px;padding:10px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);resize:vertical}
+.score{font-size:44px;font-weight:700;text-align:center;color:var(--pri);margin:8px 0}
+.flip{min-height:190px;display:flex;align-items:center;justify-content:center;text-align:center;padding:18px;width:100%;font-size:19px;background:var(--card);border:2px solid var(--pri);border-radius:18px;margin:10px 0}
+.flip.hinten{background:var(--prisoft)}
+.row{display:flex;gap:8px}.row button{flex:1}
+.hist{display:flex;flex-direction:column;gap:4px}
+.hist .row{margin-top:6px}
+.fb{margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--prisoft)}
+.tabs{display:flex;gap:6px;margin:6px 0 4px}
+.tabs button{flex:1;padding:8px 4px;font-size:15px}
+.tabs button[aria-current=true]{background:var(--pri);color:var(--onpri);border-color:var(--pri)}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;justify-content:center;background:var(--card);border-top:1px solid var(--line)}
+nav div{width:100%;max-width:360px;display:flex;gap:6px;padding:8px 14px}
+nav button{flex:1;border:0;background:transparent;font-weight:600;color:var(--muted)}
+nav button[aria-current=true]{color:var(--pri);background:var(--prisoft)}
+</style>
+</head>
+<body>
+<div id="app">
+<header><h1>Lern-App</h1></header>
+<main id="main"></main>
+</div>
+<nav><div id="nav"></div></nav>
+<script>
+{
+const $ = (s) => document.querySelector(s);
+const main = $('#main');
+const S = { view: 'start', tab: 'stich', blatt: null, quiz: null, kartenIdx: 0, hinten: false };
+const ENV = { sample: null, db: null, user: null, uid: null, col: null, ready: false, dbFehler: '' };
+let blaetter = [], dbGeladen = false, bilder = [], busy = false, status = '', statusArt = '', delId = null, bewertung = null;
+
+const mk = (tag, attrs, ...kids) => {
+  const e = document.createElement(tag);
+  for (const k in (attrs || {})) {
+    if (k === 'class') e.className = attrs[k];
+    else if (k.startsWith('on')) e[k] = attrs[k];
+    else if (attrs[k] === true) e.setAttribute(k, '');
+    else if (attrs[k] !== false && attrs[k] != null) e.setAttribute(k, attrs[k]);
+  }
+  for (const c of kids.flat()) if (c != null && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return e;
+};
+const txt = (v, d = '') => (typeof v === 'string' ? v.trim() : (v == null ? d : String(v))) || d;
+
+function fehlerText(e) {
+  const c = e && e.code;
+  if (c === 'not_granted') return 'Die KI-Funktion ist nicht freigegeben. Bitte erlaube Claude beim Öffnen der Seite den Zugriff.';
+  if (c === 'rate_limited') return 'Gerade zu viele Anfragen. Bitte später nochmal versuchen.';
+  return 'Das hat nicht geklappt' + (e && e.message ? ': ' + e.message : '.');
+}
+
+/* ---------- Bilder ---------- */
+function verkleinern(file, max = 1600) {
+  return new Promise((ok, fail) => {
+    const url = URL.createObjectURL(file), img = new Image();
+    img.onload = () => {
+      const f = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.width * f)); c.height = Math.max(1, Math.round(img.height * f));
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      c.toBlob(b => b ? ok(b) : fail(new Error('Bild konnte nicht umgewandelt werden.')), 'image/jpeg', 0.85);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); fail(new Error('Bild konnte nicht gelesen werden.')); };
+    img.src = url;
+  });
+}
+
+/* ---------- Speicher ---------- */
+const mitTimeout = (p, ms) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(new Error('Zeitüberschreitung')), ms))]);
+async function ladeBlaetter() {
+  if (!ENV.col) { dbGeladen = true; return; }
+  try {
+    const snap = await mitTimeout(ENV.col.get(), 10000);
+    blaetter = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+    blaetter.sort((a, b) => String(b.datum || '').localeCompare(String(a.datum || '')));
+    ENV.dbFehler = '';
+  } catch (e) { ENV.dbFehler = 'Verlauf konnte nicht geladen werden (' + (e.message || 'Fehler') + ').'; }
+  dbGeladen = true;
+  if (S.view === 'verlauf') render();
+}
+const speichern = async (b) => {
+  if (!ENV.col) return;
+  try { await ENV.col.doc(b.id).set(JSON.parse(JSON.stringify(b))); }
+  catch (e) { status = 'Speichern fehlgeschlagen.'; statusArt = 'err'; render(); }
+};
+
+/* ---------- Analyse ---------- */
+const ANALYSE_PROMPT = `Du bist ein freundlicher Lernhelfer. Lies das Arbeitsblatt (die Bilder) und erstelle Lernmaterial auf Deutsch.
+Antworte NUR mit einem JSON-Objekt, ohne weiteren Text, in genau diesem Format:
+{
+ "titel": "kurzer Titel",
+ "fach": "Schulfach",
+ "stichpunkte": [{"text": "...", "wichtigkeit": "hoch|mittel|niedrig"}],
+ "fragen": [{"frage": "...", "antwort": "...", "typ": "offen|multiple_choice", "optionen": ["..."]}],
+ "karteikarten": [{"vorne": "...", "hinten": "..."}]
+}
+Regeln: 8-15 Stichpunkte, 6-10 Fragen (etwa die Hälfte multiple_choice mit 4 Optionen; bei multiple_choice muss "antwort" exakt einer der Optionen entsprechen; bei "offen" kein "optionen"), 8-12 Karteikarten. Inhalte nur aus dem Arbeitsblatt.`;
+
+function bereinige(o) {
+  o = o && typeof o === 'object' ? o : {};
+  const W = ['hoch', 'mittel', 'niedrig'];
+  const stichpunkte = (Array.isArray(o.stichpunkte) ? o.stichpunkte : []).map(s => ({
+    text: txt(s && s.text), wichtigkeit: W.includes(s && s.wichtigkeit) ? s.wichtigkeit : 'mittel' })).filter(s => s.text);
+  const fragen = (Array.isArray(o.fragen) ? o.fragen : []).map(f => {
+    f = f || {};
+    const opt = Array.isArray(f.optionen) ? f.optionen.map(x => txt(x)).filter(Boolean) : [];
+    const antwort = txt(f.antwort);
+    const mc = f.typ === 'multiple_choice' && opt.length >= 2 && opt.some(x => x.toLowerCase() === antwort.toLowerCase());
+    const r = { frage: txt(f.frage), antwort, typ: mc ? 'multiple_choice' : 'offen' };
+    if (mc) r.optionen = opt;
+    return r;
+  }).filter(f => f.frage && f.antwort);
+  const karteikarten = (Array.isArray(o.karteikarten) ? o.karteikarten : []).map(k => ({
+    vorne: txt(k && k.vorne), hinten: txt(k && k.hinten), fach: 1 })).filter(k => k.vorne && k.hinten);
+  return { titel: txt(o.titel, 'Arbeitsblatt'), fach: txt(o.fach), stichpunkte, fragen, karteikarten };
+}
+
+async function analysieren() {
+  if (busy || !bilder.length || !ENV.sample) return;
+  busy = true; status = 'Claude liest dein Arbeitsblatt. Das kann eine halbe Minute dauern.'; statusArt = 'note'; render();
+  try {
+    const lim = await ENV.sample.limits();
+    if (!lim || !lim.images) throw { message: 'Bilder werden hier nicht unterstützt.' };
+    const obj = await ENV.sample.json(ANALYSE_PROMPT, { images: bilder.slice(0, 6), modelTier: 'default' });
+    const d = bereinige(obj);
+    if (!d.stichpunkte.length && !d.fragen.length && !d.karteikarten.length) throw { message: 'Auf dem Foto wurde nichts Lesbares gefunden.' };
+    const b = { id: Date.now().toString(36), datum: new Date().toISOString(), ...d, best: null };
+    blaetter.unshift(b); bilder = []; status = ''; statusArt = '';
+    S.blatt = b; S.view = 'blatt'; S.tab = 'stich'; S.quiz = null; S.kartenIdx = 0; S.hinten = false;
+    busy = false; render();
+    if (ENV.col) speichern(b);
+  } catch (e) { busy = false; status = fehlerText(e); statusArt = 'err'; render(); }
+}
+
+/* ---------- Render ---------- */
+function setNav() {
+  const nav = $('#nav'); nav.replaceChildren();
+  const items = [['start', 'Start'], ['verlauf', 'Verlauf']];
+  if (S.blatt) items.splice(1, 0, ['blatt', 'Lernen']);
+  for (const [v, l] of items) nav.append(mk('button', { 'aria-current': S.view === v ? 'true' : 'false', onclick: () => gehe(v) }, l));
+}
+function gehe(v) {
+  if (v === 'blatt') { S.view = 'blatt'; render(); return; }
+  if (location.hash !== '#' + v) location.hash = v; else { S.view = v; render(); }
+}
+function render() {
+  main.replaceChildren();
+  setNav();
+  if (S.view === 'start') viewStart();
+  else if (S.view === 'verlauf') viewVerlauf();
+  else if (S.blatt) viewBlatt();
+  else { S.view = 'start'; viewStart(); }
+}
+
+function viewStart() {
+  const aus = !ENV.sample;
+  main.append(mk('p', { class: 'muted' }, 'Foto vom Arbeitsblatt machen. Claude erstellt Stichpunkte, Quizfragen und Karteikarten.'));
+  if (ENV.ready && !ENV.sample) main.append(mk('div', { class: 'note' }, 'Die KI-Funktion ist hier nicht verfügbar. Ein Arbeitsblatt kann deshalb nicht analysiert werden.'));
+  if (ENV.ready && !ENV.col) main.append(mk('div', { class: 'note' }, 'Speichern nicht verfügbar. Die Lern-App funktioniert, merkt sich aber nichts.'));
+  const inp = mk('input', { type: 'file', accept: 'image/*', multiple: true, disabled: aus || busy,
+    onchange: async (e) => {
+      const files = [...e.target.files]; e.target.value = '';
+      try { for (const f of files) { if (bilder.length < 6) bilder.push(await verkleinern(f)); } status = ''; }
+      catch (err) { status = err.message; statusArt = 'err'; }
+      render();
+    } });
+  main.append(mk('label', { class: 'drop' + (aus ? ' off' : '') }, inp,
+    mk('b', null, bilder.length ? 'Weitere Fotos hinzufügen' : 'Arbeitsblatt fotografieren'),
+    mk('span', { class: 'muted' }, 'Tippen, dann Kamera oder Bilder wählen. Bis zu 6 Seiten.')));
+  if (bilder.length) {
+    main.append(mk('div', { class: 'thumbs' }, bilder.map((b, i) => mk('span', null, 'Seite ' + (i + 1) + ' (' + Math.round(b.size / 1024) + ' KB)'))));
+    main.append(mk('button', { class: 'btn', disabled: busy || aus, onclick: analysieren }, busy ? 'Wird analysiert …' : 'Analysieren'));
+    main.append(mk('button', { class: 'btn sek', disabled: busy, onclick: () => { bilder = []; status = ''; render(); } }, 'Fotos verwerfen'));
+  }
+  if (status) main.append(mk('div', { class: statusArt === 'err' ? 'err' : 'note', role: 'status' }, status));
+}
+
+function viewVerlauf() {
+  main.append(mk('h2', null, 'Verlauf'));
+  if (!ENV.col && ENV.ready) { main.append(mk('div', { class: 'note' }, 'Speichern nicht verfügbar. Es werden nur Blätter dieser Sitzung angezeigt.')); }
+  if (ENV.dbFehler) main.append(mk('div', { class: 'err' }, ENV.dbFehler));
+  if (!dbGeladen) { main.append(mk('p', { class: 'muted' }, 'Lade gespeicherte Arbeitsblätter …')); return; }
+  if (!blaetter.length) { main.append(mk('div', { class: 'card' }, 'Noch keine gespeicherten Arbeitsblätter.')); return; }
+  for (const b of blaetter) {
+    const datum = b.datum ? new Date(b.datum).toLocaleDateString('de-DE') : '';
+    const sicher = delId === b.id;
+    main.append(mk('div', { class: 'card hist' },
+      mk('b', null, b.titel || 'Arbeitsblatt'),
+      mk('span', { class: 'muted' }, [b.fach, datum, b.best != null ? 'Bestwert ' + b.best : ''].filter(Boolean).join(' · ')),
+      sicher
+        ? mk('div', null, mk('div', { class: 'muted' }, 'Wirklich löschen?'), mk('div', { class: 'row' },
+            mk('button', { onclick: () => { delId = null; render(); } }, 'Abbrechen'),
+            mk('button', { class: 'bad', onclick: () => loesche(b.id) }, 'Löschen')))
+        : mk('div', { class: 'row' },
+            mk('button', { class: 'btn', style: 'margin-top:0', onclick: () => oeffne(b) }, 'Öffnen'),
+            mk('button', { onclick: () => { delId = b.id; render(); }, 'aria-label': 'Löschen: ' + (b.titel || '') }, 'Löschen'))));
+  }
+}
+function oeffne(b) { S.blatt = b; S.view = 'blatt'; S.tab = 'stich'; S.quiz = null; S.kartenIdx = 0; S.hinten = false; bewertung = null; render(); }
+async function loesche(id) {
+  delId = null;
+  const alt = blaetter;
+  blaetter = blaetter.filter(b => b.id !== id);
+  if (S.blatt && S.blatt.id === id) { S.blatt = null; S.quiz = null; }
+  render();
+  if (ENV.col) { try { await ENV.col.doc(id).delete(); } catch (e) { blaetter = alt; ENV.dbFehler = 'Löschen fehlgeschlagen.'; render(); } }
+}
+
+function viewBlatt() {
+  const b = S.blatt;
+  main.append(mk('h2', null, b.titel || 'Arbeitsblatt'));
+  if (b.fach) main.append(mk('div', { class: 'muted' }, b.fach));
+  const T = [['stich', 'Stichpunkte'], ['quiz', 'Quiz'], ['karten', 'Karten']];
+  main.append(mk('div', { class: 'tabs' }, T.map(([k, l]) => mk('button', { 'aria-current': S.tab === k ? 'true' : 'false', onclick: () => { S.tab = k; bewertung = null; render(); } }, l))));
+  if (S.tab === 'stich') tabStich(b); else if (S.tab === 'quiz') tabQuiz(b); else tabKarten(b);
+}
+
+function tabStich(b) {
+  const N = { hoch: 'Sehr wichtig', mittel: 'Wichtig', niedrig: 'Gut zu wissen' };
+  if (!b.stichpunkte.length) main.append(mk('div', { class: 'card' }, 'Keine Stichpunkte vorhanden.'));
+  for (const w of ['hoch', 'mittel', 'niedrig']) {
+    const l = b.stichpunkte.filter(s => s.wichtigkeit === w);
+    if (l.length) main.append(mk('h3', { class: 'gh ' + w }, N[w]), l.map(s => mk('div', { class: 'sp ' + w }, s.text)));
+  }
+}
+
+/* ---------- Quiz ---------- */
+function tabQuiz(b) {
+  if (!b.fragen.length) { main.append(mk('div', { class: 'card' }, 'Keine Fragen vorhanden.')); return; }
+  if (!S.quiz || S.quiz.id !== b.id) S.quiz = { id: b.id, i: 0, punkte: 0, fertig: false, beantwortet: false };
+  const q = S.quiz, max = b.fragen.length * 2;
+  if (q.i >= b.fragen.length) {
+    main.append(mk('div', { class: 'card' }, mk('div', { class: 'score' }, q.punkte + ' / ' + max),
+      mk('p', { class: 'muted', style: 'text-align:center' }, 'Bestwert: ' + (b.best != null ? b.best : q.punkte) + ' / ' + max),
+      mk('button', { class: 'btn', onclick: () => { S.quiz = null; bewertung = null; render(); } }, 'Nochmal')));
+    return;
+  }
+  const f = b.fragen[q.i], mc = f.typ === 'multiple_choice' && f.optionen;
+  const card = mk('div', { class: 'card' },
+    mk('div', { class: 'muted' }, 'Frage ' + (q.i + 1) + ' von ' + b.fragen.length + ' · Punkte: ' + q.punkte + ' / ' + max),
+    mk('h3', { style: 'margin-top:8px' }, f.frage));
+  const fb = mk('div');
+  const weiter = (html) => {
+    q.beantwortet = true;
+    fb.replaceChildren(mk('div', { class: 'fb', role: 'status' }, html),
+      mk('button', { class: 'btn', onclick: () => { q.i++; q.beantwortet = false; bewertung = null; if (q.i >= b.fragen.length) abschluss(b, q); render(); } },
+        q.i + 1 >= b.fragen.length ? 'Ergebnis' : 'Weiter'));
+  };
+  if (mc) {
+    const rich = f.antwort.toLowerCase();
+    f.optionen.forEach(o => {
+      const btn = mk('button', { class: 'opt' }, o);
+      btn.onclick = () => {
+        if (q.beantwortet) return;
+        const ok = o.toLowerCase() === rich;
+        card.querySelectorAll('.opt').forEach(x => { x.disabled = true; if (x.textContent.toLowerCase() === rich) x.classList.add('richtig'); });
+        if (ok) q.punkte += 2; else btn.classList.add('falsch');
+        weiter(ok ? 'Richtig! +2 Punkte' : 'Leider falsch. Richtig: ' + f.antwort);
+      };
+      card.append(btn);
+    });
+  } else {
+    const ta = mk('textarea', { placeholder: 'Deine Antwort …', 'aria-label': 'Deine Antwort' });
+    const send = mk('button', { class: 'btn', disabled: !ENV.sample }, 'Prüfen');
+    send.onclick = async () => {
+      if (q.beantwortet) return;
+      send.disabled = true; ta.disabled = true;
+      fb.replaceChildren(mk('div', { class: 'fb' }, 'Wird bewertet …'));
+      const prompt = `Bewerte die Schülerantwort auf Deutsch, freundlich und knapp.
+Frage: ${f.frage}
+Musterantwort: ${f.antwort}
+Antwort des Schülers: ${ta.value.trim() || '(leer)'}
+Vergib 0 (falsch), 1 (teilweise richtig) oder 2 (richtig) Punkte.
+Antworte NUR mit JSON: {"punkte": 0|1|2, "feedback": "ein bis zwei Sätze"}`;
+      try {
+        const r = await ENV.sample.json(prompt, { modelTier: 'default', cache: false });
+        const p = Math.max(0, Math.min(2, parseInt(r && r.punkte, 10) || 0));
+        q.punkte += p;
+        weiter(mk('div', null, mk('b', null, p + ' / 2 Punkte'), mk('div', null, txt(r && r.feedback)), mk('div', { class: 'muted' }, 'Musterantwort: ' + f.antwort)));
+      } catch (e) {
+        fb.replaceChildren(mk('div', { class: 'err' }, fehlerText(e)));
+        send.disabled = false; ta.disabled = false;
+      }
+    };
+    card.append(ta, send);
+    if (!ENV.sample) card.append(mk('div', { class: 'note' }, 'Offene Antworten können ohne KI nicht bewertet werden.'));
+  }
+  card.append(fb);
+  main.append(card);
+}
+function abschluss(b, q) {
+  if (b.best == null || q.punkte > b.best) { b.best = q.punkte; speichern(b); }
+}
+
+/* ---------- Karteikarten ---------- */
+function tabKarten(b) {
+  const ks = b.karteikarten;
+  if (!ks.length) { main.append(mk('div', { class: 'card' }, 'Keine Karteikarten vorhanden.')); return; }
+  const zaehl = [1, 2, 3, 4, 5].map(n => ks.filter(k => k.fach === n).length);
+  const n = zaehl.findIndex(c => c > 0) + 1;
+  const pool = ks.map((k, i) => [k, i]).filter(([k]) => k.fach === n);
+  let idx = S.kartenIdx;
+  if (!(ks[idx] && ks[idx].fach === n)) { idx = pool[Math.floor(Math.random() * pool.length)][1]; S.kartenIdx = idx; S.hinten = false; }
+  const k = ks[idx];
+  main.append(mk('div', { class: 'muted' }, 'Fächer: ' + zaehl.map((c, i) => 'F' + (i + 1) + ': ' + c).join(' · ')));
+  main.append(mk('button', { class: 'flip' + (S.hinten ? ' hinten' : ''), 'aria-label': 'Karte umdrehen', onclick: () => { S.hinten = !S.hinten; render(); } }, S.hinten ? k.hinten : k.vorne));
+  main.append(mk('p', { class: 'muted', style: 'text-align:center' }, 'Tippen zum Umdrehen · Fach ' + k.fach));
+  if (S.hinten) {
+    const w = (ok) => { k.fach = ok ? Math.min(5, k.fach + 1) : 1; S.hinten = false; S.kartenIdx = -1; speichern(b); render(); };
+    main.append(mk('div', { class: 'row' }, mk('button', { class: 'bad', onclick: () => w(false) }, 'Nicht gewusst'), mk('button', { class: 'good', onclick: () => w(true) }, 'Gewusst')));
+  }
+}
+
+/* ---------- Start ---------- */
+const route = () => { const h = location.hash.replace('#', ''); if (h === 'start' || h === 'verlauf') { S.view = h; render(); } };
+window.addEventListener('hashchange', route);
+
+async function start(data) {
+  data = data && typeof data === 'object' ? data : {};
+  if (data.view) S.view = data.view;
+  if (data.tab) S.tab = data.tab;
+  if (data.blatt && data.blatt.id) { S.blatt = data.blatt; blaetter = [data.blatt]; }
+  if (data.quiz) S.quiz = data.quiz;
+  if (Number.isInteger(data.kartenIdx)) S.kartenIdx = data.kartenIdx;
+  S.hinten = !!data.hinten;
+  if (S.view === 'blatt' && !S.blatt) S.view = 'start';
+  const h = location.hash.replace('#', '');
+  if (!data.view && (h === 'verlauf' || h === 'start')) S.view = h;
+  render();
+  const get = async (n) => { try { return (await claude.use(n)) || null; } catch (e) { return null; } };
+  if (typeof claude === 'undefined' && !window.claude) { ENV.ready = true; dbGeladen = true; render(); return; }
+  const [sample, db, user] = await Promise.all([get('sample'), get('db'), get('user')]);
+  ENV.sample = sample; ENV.db = db; ENV.user = user;
+  try { if (db && user) { ENV.uid = await user.id(); ENV.col = db.collection('data/users/' + ENV.uid + '/blaetter'); } } catch (e) { ENV.col = null; }
+  ENV.ready = true;
+  render();
+  const lokal = S.blatt;
+  await ladeBlaetter();
+  if (lokal && !blaetter.some(b => b.id === lokal.id)) blaetter.unshift(lokal);
+  else if (lokal) S.blatt = blaetter.find(b => b.id === lokal.id);
+}
+
+window.claude?.hot?.snapshot(() => ({ view: S.view, tab: S.tab, blatt: S.blatt, quiz: S.quiz, kartenIdx: S.kartenIdx, hinten: S.hinten }));
+window.claude?.hot?.ready ? window.claude.hot.ready(start) : start(window.claude?.hot?.data ?? {});
+}
+</script>
+</body>
+</html>
