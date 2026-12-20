@@ -78,7 +78,8 @@ function lokalMittel(gray, W, H, r) {
   return out;
 }
 // Graustufen, Hintergrundausgleich (Schatten), adaptive Binarisierung -> schwarzer Text auf weissem Grund
-function verbessere(c) {
+// bin = false: nur Schattenausgleich (Graustufen); bin = true: zusaetzlich Binarisierung
+function verbessere(c, bin) {
   const W = c.width, H = c.height, g = c.getContext('2d', { willReadFrequently: true });
   const d = g.getImageData(0, 0, W, H), p = d.data, n = W * H;
   const gray = new Float32Array(n);
@@ -88,6 +89,11 @@ function verbessere(c) {
   const bg = lokalMittel(gray, W, H, rBg);
   const norm = new Float32Array(n);
   for (let j = 0; j < n; j++) { let v = gray[j] / Math.max(bg[j], 1) * 200; norm[j] = v > 255 ? 255 : v; }
+  if (!bin) {
+    for (let j = 0, i = 0; j < n; j++, i += 4) { const v = Math.min(255, norm[j] * 1.275); p[i] = p[i + 1] = p[i + 2] = v; p[i + 3] = 255; }
+    g.putImageData(d, 0, 0);
+    return c;
+  }
   // Bradley/Sauvola-artige Schwelle auf dem ausgeglichenen Bild
   const rT = Math.max(8, Math.round(Math.max(W, H) / 150));
   const mu = lokalMittel(norm, W, H, rT);
@@ -123,13 +129,12 @@ async function bildVorbereiten(item) {
   const og = out.getContext('2d', { willReadFrequently: true });
   og.imageSmoothingQuality = 'high'; og.drawImage(src, 0, 0, out.width, out.height);
   if (bmp.close) bmp.close();
-  try { verbessere(out); } catch (e) { /* ohne Binarisierung weiter */ }
   return out;
 }
 
 /* ---------- Texterkennung ---------- */
 const LANG_PATH = 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/deu@1.0.0/4.0.0_best_int';
-let worker = null, workerP = null, curIdx = 0, curN = 1;
+let worker = null, workerP = null, curIdx = 0, curN = 1, curOff = 0, curSpan = 1;
 function ladeTesseract() {
   if (window.Tesseract) return Promise.resolve();
   return new Promise((ok, fail) => {
@@ -147,7 +152,7 @@ function setP(p, label) {
 }
 function logger(m) {
   if (!m) return;
-  if (m.status === 'recognizing text') { const p = (curIdx + (m.progress || 0)) / curN; setP(p, 'Text wird erkannt … ' + Math.round(p * 100) + ' %'); }
+  if (m.status === 'recognizing text') { const p = (curIdx + curOff + (m.progress || 0) * curSpan) / curN; setP(p, 'Text wird erkannt … ' + Math.round(p * 100) + ' %'); }
   else if (/load|initiali/i.test(m.status || '')) setP(S.prog, 'Sprachdaten werden geladen …');
 }
 function holeWorker() {
@@ -192,42 +197,145 @@ function zeileGut(ws) {
   if (wirr / ws.length > 0.4) return false;
   return true;
 }
-function filtereErgebnis(data) {
-  const absaetze = [];
+// true = plausibles Wort, false = Fragment/Salat, null = nur Satzzeichen/Symbol
+function wPlaus(t) {
+  let w = String(t).replace(RAND, '');
+  if (w.endsWith('-')) w = w.slice(0, -1);
+  if (!/[\p{L}\d]/u.test(w)) return null;
+  return wortOk(w);
+}
+// Ergebnis -> Absaetze -> Zeilen { ws: [{text, conf, ok}], mean, plaus }
+function leseZeilen(data) {
+  const out = [];
   for (const lines of zeilenAusErgebnis(data)) {
+    const para = [];
+    for (const ln of lines) {
+      const ws = (ln.words || []).filter(w => w && typeof w.text === 'string' && w.text.trim())
+        .map(w => ({ text: w.text.trim(), conf: w.confidence == null ? 100 : w.confidence }));
+      if (!ws.length) continue;
+      let sum = 0, len = 0, pl = 0, tot = 0;
+      for (const w of ws) {
+        w.ok = wPlaus(w.text);
+        if (w.ok === null) continue;
+        const l = w.text.replace(/[^\p{L}\d]/gu, '').length;
+        sum += w.conf * l; len += l; tot++; if (w.ok) pl++;
+      }
+      if (!tot) continue;
+      para.push({ ws, mean: sum / len, plaus: pl / tot });
+    }
+    if (para.length) out.push(para);
+  }
+  return out;
+}
+// Mittlere Konfidenz (Zeichen-gewichtet) und Score = Konfidenz x Menge plausibler Zeichen
+function bewerteSeite(paras) {
+  let all = 0, alln = 0, sc = 0;
+  for (const p of paras) for (const ln of p) for (const w of ln.ws) {
+    if (w.ok === null) continue;
+    const l = w.text.replace(/[^\p{L}\d]/gu, '').length;
+    all += w.conf * l; alln += l; if (w.ok) sc += w.conf * l;
+  }
+  return { conf: alln ? all / alln : 0, score: sc / 100 };
+}
+const BULLET = /^[-•*–—·»«●○■▪◦+¢©®@>]$/;
+// Strenge Stufe: nur Zeilen mit brauchbarer Konfidenz und ohne Salat
+function filtereStreng(paras) {
+  const absaetze = [];
+  for (const lines of paras) {
     const outL = [];
     for (const ln of lines) {
-      const ws = (ln.words || []).filter(w => w && typeof w.text === 'string' && w.text.trim() && (w.confidence == null || w.confidence >= 60));
-      if (!ws.length) continue;
-      const mean = ws.reduce((a, w) => a + (w.confidence == null ? 100 : w.confidence), 0) / ws.length;
-      if (mean < 65 || !zeileGut(ws)) continue;
-      outL.push(ws.map(w => w.text.trim()).join(' '));
+      if (!(ln.mean >= 50 || (ln.mean >= 35 && ln.plaus >= 0.85))) continue;
+      // einzelne unsichere Woerter (Konfidenz < 30) oder viele wacklige Woerter: Zeile gehoert nicht in die sichere Stufe
+      const lw = ln.ws.filter(w => w.ok !== null && w.text.replace(/[^\p{L}\d]/gu, '').length >= 3);
+      if (lw.some(w => w.conf < 30) || lw.filter(w => w.conf < 50).length > lw.length * 0.3) continue;
+      const ws = ln.ws.filter((w, i) => w.ok !== null || (i === 0 && BULLET.test(w.text)));
+      if (!ws.length || !zeileGut(ws.filter(w => w.ok !== null))) continue;
+      outL.push(ws.map(w => w.text).join(' '));
     }
     if (outL.length) absaetze.push(outL.join('\n'));
   }
   return absaetze.join('\n\n');
 }
+// Milde Stufe (Fallback): ganze Saetze/Listenzeilen mit mind. 70 % plausiblen Woertern, Endzeichen und Verb nicht noetig
+function milderText(paras) {
+  const out = []; let satz = 0;
+  for (const lines of paras) {
+    const L = lines.filter(ln => ln.mean >= 35 && ln.plaus >= 0.7)
+      .map(ln => ln.ws.filter(w => w.ok !== null).map(w => w.text).join(' ')).filter(Boolean);
+    const units = [], maxL = Math.max(...L.map(x => x.length), 0);
+    for (const l of L) {
+      const last = units[units.length - 1];
+      if (last && /\p{L}-$/u.test(last) && /^\p{Ll}/u.test(l)) units[units.length - 1] = last.slice(0, -1) + l;
+      else if (last && !/[.!?:]["“”«»)]*$/.test(last) && (/^\p{Ll}/u.test(l) || (L.length > 1 && last.length >= 0.8 * maxL))) units[units.length - 1] = last + " " + l;
+      else units.push(l);
+    }
+    for (const u of units) {
+      for (const s0 of saetze(u, false)) {
+        const s = s0.replace(/^[^\p{L}\d„"(]+/u, '').trim();
+        const toks = s.split(/\s+/).filter(Boolean);
+        const pl = toks.filter(t => wPlaus(t) === true).length, tot = toks.filter(t => wPlaus(t) !== null).length;
+        if (!tot || pl / tot < 0.7) continue;
+        const endet = /[.!?:]["“”«»)]*$/.test(s);
+        const letzt = (toks[toks.length - 1] || '').replace(RAND, '').toLowerCase();
+        if (pl >= 3 && s.length >= 12) {
+          if (!endet && ENDE_SCHLECHT.has(letzt)) continue; satz++;
+          out.push(endet ? s : '- ' + s + '.'); // ohne Endzeichen = Listenzeile
+        } else if (pl <= 6 && toks.length === pl && toks.some(w => w.length >= 4 && VOKAL.test(w) && w !== w.toUpperCase()) && /^\p{Lu}/u.test(s) && s.length >= 3 && s.length <= 60 && !/[.!?,;]$/.test(s) && !ENDE_SCHLECHT.has(letzt)) {
+          out.push("", s);
+        }
+      }
+    }
+    out.push('');
+  }
+  return satz ? out.join('\n').replace(/\n{3,}/g, '\n\n').trim() : '';
+}
+const zeilenZahl = (t) => t.split('\n').filter(x => x.trim()).length;
+function kopieCanvas(c) {
+  const k = document.createElement('canvas'); k.width = c.width; k.height = c.height;
+  k.getContext('2d', { willReadFrequently: true }).drawImage(c, 0, 0); return k;
+}
+async function erkenneSeite(w, cv) {
+  curOff = 0; curSpan = 0.6;
+  let gr = cv;
+  try { gr = verbessere(kopieCanvas(cv), false); } catch (e) { /* Original */ }
+  let paras = leseZeilen((await w.recognize(gr, {}, { blocks: true, text: true })).data || {});
+  let b = bewerteSeite(paras);
+  if (b.conf < 70) {
+    curOff = 0.6; curSpan = 0.4;
+    try {
+      const bn = verbessere(kopieCanvas(cv), true);
+      const p2 = leseZeilen((await w.recognize(bn, {}, { blocks: true, text: true })).data || {});
+      const b2 = bewerteSeite(p2);
+      if (b2.score > b.score) { paras = p2; b = b2; }
+    } catch (e) { /* bei Fehler beim ersten Ergebnis bleiben */ }
+  }
+  return { paras, conf: b.conf };
+}
 async function texterkennung() {
   if (S.busy || !bilder.length) return;
-  S.busy = true; S.status = ''; setP(0, 'Texterkennung wird geladen …'); render();
+  S.busy = true; S.status = ''; S.hinweis = ''; setP(0, 'Texterkennung wird geladen …'); render();
   try {
     const w = await holeWorker();
     curN = bilder.length;
-    const teile = []; let roh = 0;
+    const streng = [], alle = []; let confSum = 0;
     for (curIdx = 0; curIdx < curN; curIdx++) {
       setP(curIdx / curN, 'Seite ' + (curIdx + 1) + ' von ' + curN + ' wird vorbereitet …');
       const cv = await bildVorbereiten(bilder[curIdx]);
-      const r = await w.recognize(cv, {}, { blocks: true, text: true });
-      const d = (r && r.data) || {};
-      roh += (d.text || '').length;
-      teile.push(filtereErgebnis(d));
+      const r = await erkenneSeite(w, cv);
+      confSum += r.conf; alle.push(...r.paras);
+      streng.push(filtereStreng(r.paras));
     }
-    const t = bereinigeText(teile.join('\n\n')).trim();
-    if (!t || t.replace(/\s/g, '').length < 25) {
+    let t = bereinigeText(streng.join('\n\n')).trim();
+    const nS = zerlege(t).filter(u => !u.kopf).length;
+    if (nS < 6) {
+      const m = milderText(alle);
+      if (nS < 3 ? zeilenZahl(m) > zeilenZahl(t) : (confSum / curN < 75 && zeilenZahl(m) > 1.5 * zeilenZahl(t))) { t = m; S.hinweis = 'Der Text wurde nur teilweise sicher erkannt. Bitte prüfe ihn und korrigiere Fehler.'; }
+    }
+    if (!t || t.replace(/\s/g, '').length < 20) {
       throw new Error('Text schlecht lesbar – bitte näher oder heller fotografieren oder das Foto zuschneiden.');
     }
     S.text = t; bilder = []; S.view = 'text'; S.status = ''; S.fromFoto = true;
-  } catch (e) { S.status = (e && e.message) || 'Texterkennung fehlgeschlagen.'; S.statusArt = 'err'; }
+  } catch (e) { S.hinweis = ""; S.status = (e && e.message) || 'Texterkennung fehlgeschlagen.'; S.statusArt = 'err'; }
   S.busy = false; render();
 }
 
@@ -322,7 +430,8 @@ const MONATE = 'Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktobe
 
 /* ---------- Satz- und Wortprüfung (nur vollständige, saubere Sätze) ---------- */
 const ABK = /\b(?:z\.\s?B|d\.\s?h|u\.\s?a|u\.\s?U|bzw|ca|usw|etc|vgl|Nr|Abb|Dr|Prof|ggf|evtl|sog|inkl|bspw|v\.\s?a|v\.\s?Chr|n\.\s?Chr|o\.\s?ä|z\.\s?T|Mio|Mrd)\./g;
-const ZWEI = new Set('ab am an da du er es ei im in ja je ob so um wo zu ur öl ex'.split(' '));
+const ZWEI = new Set('ab am an da du er es ei im in ja je ob so um wo zu ur öl ex ah oh eh ha he hi ca'.split(' '));
+const ELEM = new Set('He Li Be Ne Na Mg Al Si Cl Ar Ca Sc Ti Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Zr Nb Mo Ag Cd In Sn Sb Te Xe Cs Ba La Ce Pt Au Hg Pb Bi Ra Rn Th Pu'.split(' '));
 const FRAG = new Set('ge ver be zer ent emp tion ung keit heit lich isch schaft ig bar sam los'.split(' '));
 const EINHEIT = new Set('km cm mm kg mg ml dl nm hz khz mhz ph pm'.split(' '));
 const VERB = new Set(('ist sind war waren sei seien wäre wären hat haben hatte hatten wird werden wurde wurden worden kann können konnte konnten muss müssen musste ' +
@@ -339,20 +448,25 @@ const BEGRIFF = /^\p{Lu}[^:.!?\s]*(?:\s[^:.!?\s]+){0,3}:\s+\S+\s+\S+/u;
 function teilOk(p, mehrteilig) {
   const l = p.toLowerCase(), gr = p === p.toUpperCase();
   if (p.length === 1) return mehrteilig && gr;
-  if (p.length === 2) return ZWEI.has(l) || gr;
+  if (p.length === 2) return ZWEI.has(l) || gr || ELEM.has(p);
+  if (/^\p{Ll}{1,2}\p{Lu}+$/u.test(p)) return true; // pH, mRNA, kW
   if (FRAG.has(l)) return false;
   if (!VOKAL.test(p) && !(gr && p.length <= 5) && !EINHEIT.has(l)) return false;
   if (/(.)\1\1/.test(l)) return false;
   if (/\p{Ll}\p{Lu}/u.test(p)) return false;
   if (!gr || VOKAL.test(p)) {
     const k = l.replace(/tsch|sch|ch|ck|ph|th|ß/g, 'a').replace(/(?:st|s)$/, '');
-    if (/[^aeiouäöüy]{5,}/.test(k)) return false;
+    if (/[^aeiouäöüy]{6,}/.test(k)) return false;
   }
   return true;
 }
 function wortOk(w) {
+  w = w.replace(/[₀-₉]/g, '1').replace(/[⁰¹²³⁴-⁹]/g, '1');
   if (/\d/.test(w)) {
     if (/^\d+(?:[.,:]\d+)*(?:er|ern|en|ten|ste|sten|%|°C?|km|m|cm|mm|kg|g|l|ml|s|h|min|D|€)?$/.test(w)) return true;
+    if (/^\d+(?:[.,:\-–\/]\d+)+(?:%|°C?|km|m|cm|mm|kg|g|l|ml|s|h|min|€)?$/.test(w)) return true;
+    const mm = w.match(/^\d+(?:[.,]\d+)?[-–]?(\p{L}+)$/u);
+    if (mm) return mm[1].length === 1 || teilOk(mm[1], true);
     return /^(?:\p{Lu}\p{Ll}?\d*){1,5}$/u.test(w);
   }
   if (!/^\p{L}+(?:[-\/’']\p{L}+)*$/u.test(w)) return false;
@@ -387,11 +501,12 @@ function hatVerb(ws) {
   });
 }
 const SATZ_START = /^["„“«»(]?[\p{Lu}\d]/u;
-function istGuterSatz(s) {
+// liste = Stichpunkt/Listenzeile: Verb und Endzeichen nicht noetig, mind. 3 plausible Woerter
+const MAXL = 280;
+function istGuterSatz(s, liste) {
   s = String(s).trim();
-  if (s.length < 15 || s.length > 220 || !SATZ_START.test(s)) return false;
+  if (s.length < (liste ? 10 : 15) || s.length > MAXL || !SATZ_START.test(s)) return false;
   const endet = /[.!?:]["“”«»)]*$/.test(s);
-  if (!endet && !BEGRIFF.test(s)) return false;
   if (!klammernOk(s)) return false;
   // grossgeschriebener Artikel mitten im Satz ohne Satzzeichen davor = zwei Satzteile zusammengerutscht
   const tk = s.split(/\s+/);
@@ -399,9 +514,11 @@ function istGuterSatz(s) {
   const ws = pruefWoerter(s);
   if (!ws) return false;
   const bw = ws.filter(w => /\p{L}/u.test(w));
-  if (bw.length < 4) return false;
+  if (bw.length < (liste ? 3 : 4)) return false;
   if (ENDE_SCHLECHT.has(bw[bw.length - 1].toLowerCase())) return false;
-  if ((s.match(/\p{L}/gu) || []).length / s.replace(/\s/g, '').length < 0.8) return false;
+  if ((s.match(/\p{L}/gu) || []).length / s.replace(/\s/g, '').length < (liste ? 0.75 : 0.8)) return false;
+  if (liste) return true;
+  if (!endet && !BEGRIFF.test(s)) return bw.length >= 5 && hatVerb(bw);
   return hatVerb(bw) || BEGRIFF.test(s);
 }
 function istUeberschrift(t) {
@@ -414,8 +531,8 @@ function istUeberschrift(t) {
   return !ENDE_SCHLECHT.has(bw[bw.length - 1].toLowerCase());
 }
 // Nie kuerzen: zu lange Saetze nur an Semikolons teilen, wenn alle Teile gut sind, sonst verwerfen
-function gutSaetze(s) {
-  if (s.length <= 220) return istGuterSatz(s) ? [s] : [];
+function gutSaetze(s, liste) {
+  if (s.length <= MAXL) return istGuterSatz(s, liste) ? [s] : [];
   const ps = s.split(/;\s+/), out = [];
   if (ps.length < 2) return [];
   for (let p of ps) {
@@ -440,14 +557,39 @@ function zerlege(roh) {
     .replace(/(\p{L})-[ \t]*\n+[ \t]*(?!(?:und|oder|bzw|sowie)\b)(\p{Ll})/gu, '$1$2')
     .replace(/(\p{L})-[ \t]+(?!(?:und|oder|bzw|sowie)\b)(\p{Ll})/gu, '$1$2');
   const units = []; let buf = '', bul = false;
-  const flush = () => { if (buf) { for (const s of saetze(buf, bul)) for (const g of gutSaetze(s)) units.push({ t: g, kopf: false }); } buf = ''; bul = false; };
-  for (const ln of t.split('\n').map(s => s.trim())) {
+  const flush = () => {
+    if (buf && !bul) buf = buf.replace(/[,;]$/, ".");
+    if (buf) for (const s of saetze(buf, bul)) for (let g of gutSaetze(s, bul)) {
+      if (!/[.!?:]["“”«»)]*$/.test(g)) g += '.';
+      units.push({ t: g, kopf: false, liste: bul });
+    }
+    buf = ''; bul = false;
+  };
+  const lines = t.split('\n').map(s => s.trim());
+  // Zeilen ohne Endzeichen, die als Aufzaehlung ohne Stichpunktzeichen gelten (mind. 3 Zeilen in Folge,
+  // oder 2, wenn beide deutlich kuerzer als die laengste Zeile sind)
+  const maxLen = Math.max(50, ...lines.map(l => l.length));
+  const MARK = /^(?:[-•*–—·»«●○■▪◦+¢©®@>]|\d{1,2}[.)]|[eo](?=\s+\p{Lu}))\s+/u;
+  const kand = lines.map(l => { if (!l) return false; const x = l.replace(MARK, ''); return x.length <= 90 && x.split(' ').length >= 3 && /^[\p{Lu}\d]/u.test(x) && !/[.!?,;:]$/.test(x)
+    && !ENDE_SCHLECHT.has(x.split(' ').pop().toLowerCase()); });
+  const istItem = lines.map(() => false);
+  const nb = lines.map((l, i) => i).filter(i => lines[i]); // Leerzeilen (Absatzgrenzen) zaehlen nicht als Unterbrechung
+  for (let a = 0; a < nb.length;) {
+    if (!kand[nb[a]]) { a++; continue; }
+    let b = a; while (b < nb.length && kand[nb[b]]) b++;
+    const run = nb.slice(a, b);
+    if (run.length >= 3 || (run.length === 2 && run.every(k => lines[k].length < 0.85 * maxLen))) for (const k of run) istItem[k] = true;
+    a = b;
+  }
+  for (let li = 0; li < lines.length; li++) {
+    const ln = lines[li];
     if (!ln) { flush(); continue; }
-    const m = ln.match(/^(?:[-•*–·»]|\d{1,2}[.)])\s+(.+)$/);
+    const m = ln.match(/^(?:[-•*–—·»«●○■▪◦+¢©®@>]|\d{1,2}[.)]|[eo](?=\s+\p{Lu}))\s+(.+)$/u);
     if (m) { flush(); buf = m[1]; bul = true; continue; }
+    if (istItem[li]) { flush(); buf = ln; bul = true; continue; }
     const wc = ln.split(' ').length;
     if (wc <= 3 && !pruefWoerter(ln)) continue; // Datensalat-Zeile
-    if (bul && buf && !/[.!?:,;-]$/.test(buf) && /^[\p{Lu}\d]/u.test(ln)) flush(); // Stichpunkt ohne Punkt ist hier zu Ende
+    if (bul && buf && (!/[.!?:,;-]$/.test(buf) || /[.!?]["“”«»)]*$/.test(buf)) && /^[\p{Lu}\d]/u.test(ln)) flush(); // Stichpunkt/Satz ist hier zu Ende
     const kopf = ln.length <= 60 && wc <= 8 && /^[\p{Lu}\d]/u.test(ln) && !/[.!?,;]$/.test(ln) && (ln.endsWith(':') || !buf || /[.!?:]$/.test(buf));
     if (kopf) { flush(); if (istUeberschrift(ln)) units.push({ t: ln, kopf: true }); continue; }
     if (!buf) buf = ln;
@@ -460,7 +602,7 @@ function zerlege(roh) {
 // Gefilterter Text fuer die Anzeige: ein Satz pro Zeile, Ueberschriften als eigene Zeile
 function bereinigeText(roh) {
   const out = [];
-  for (const u of zerlege(String(roh || ''))) { if (u.kopf && out.length) out.push(''); out.push(u.t); }
+  for (const u of zerlege(String(roh || ''))) { if (u.kopf && out.length) out.push(''); out.push(u.liste ? '- ' + u.t : u.t); }
   return out.join('\n');
 }
 function woerter(t) {
@@ -579,7 +721,7 @@ function analysiere(roh) {
     for (const m of (it.t.match(/\d[\d.,]*\d|\d/g) || [])) pools.zahlen.push(m);
   }
   const rang = { hoch: 0, mittel: 1, niedrig: 2 };
-  const cands = satz.filter(it => !it.def && it.imp !== 'niedrig' && it.ws.length >= 5 && it.t.length >= 25 && it.t.length <= 220)
+  const cands = satz.filter(it => !it.def && it.imp !== 'niedrig' && it.ws.length >= 5 && it.t.length >= 25 && it.t.length <= MAXL)
     .sort((a, b) => rang[a.imp] - rang[b.imp] || a.idx - b.idx);
   const lk = [];
   for (const it of cands) { if (lk.length >= 20) break; const g = luecke(it, freq); if (g) lk.push(g); }
@@ -652,7 +794,7 @@ function viewStart() {
     mk('li', null, 'Das Blatt soll das Bild füllen; scharf und nicht verwackelt.'))));
   main.append(mk('button', { class: 'btn big', disabled: dis, onclick: () => $('#cam').click() }, 'Foto aufnehmen'));
   main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => $('#gal').click() }, 'Aus Galerie wählen'));
-  main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => { S.view = 'text'; S.text = ''; S.status = ''; S.fromFoto = false; render(); } }, 'Text einfügen'));
+  main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => { S.view = 'text'; S.text = ''; S.status = ''; S.fromFoto = false; S.hinweis = ''; render(); } }, 'Text einfügen'));
   if (bilder.length) {
     main.append(mk('div', { class: 'thumbs' }, bilder.map((b, i) => mk('span', { onclick: () => { if (!S.busy) cropStart(b); } }, 'Seite ' + (i + 1) + ' (ändern)'))));
     main.append(mk('button', { class: 'btn', disabled: dis, onclick: texterkennung }, dis ? 'Läuft …' : 'Text erkennen'));
@@ -670,6 +812,7 @@ function viewStart() {
 
 function viewText() {
   main.append(mk('h2', null, S.fromFoto ? 'Erkannter Text' : 'Text einfügen'));
+  if (S.fromFoto && S.hinweis) main.append(mk('div', { class: 'note', role: 'status' }, S.hinweis));
   main.append(mk('p', { class: 'muted' }, S.fromFoto ? 'Prüfe den Text und korrigiere Fehler, bevor du auswertest.' : 'Füge hier den Text ein, den du lernen willst.'));
   const ta = mk('textarea', { class: 'gross', 'aria-label': 'Text', placeholder: 'Text hier einfügen …' });
   ta.value = S.text;
