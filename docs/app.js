@@ -5,7 +5,7 @@ const main = $('#main');
 const KEY = 'lernapp.v1';
 const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 const S = { view: 'start', tab: 'stich', blatt: null, quiz: null, kartenIdx: -1, hinten: false,
-  text: '', busy: false, prog: 0, progLabel: '', status: '', statusArt: '', seiten: [], sel: null, selSeite: 0, markieren: false, flash: '' };
+  text: '', busy: false, prog: 0, progLabel: '', status: '', statusArt: '', seiten: [], fotos: null, sel: null, selSeite: 0, markieren: false, flash: '' };
 let blaetter = [], bilder = [], delId = null, progBar = null, progTxt = null;
 
 const mk = (tag, attrs, ...kids) => {
@@ -211,7 +211,7 @@ function leseZeilen(data) {
     const para = [];
     for (const ln of lines) {
       const ws = (ln.words || []).filter(w => w && typeof w.text === 'string' && w.text.trim())
-        .map(w => ({ text: w.text.trim(), conf: w.confidence == null ? 100 : w.confidence }));
+        .map(w => ({ text: w.text.trim(), conf: w.confidence == null ? 100 : w.confidence, bbox: w.bbox || null }));
       if (!ws.length) continue;
       let sum = 0, len = 0, pl = 0, tot = 0;
       for (const w of ws) {
@@ -237,6 +237,7 @@ function bewerteSeite(paras) {
   }
   return { conf: alln ? all / alln : 0, score: sc / 100 };
 }
+const nw = (t) => String(t).toLowerCase().replace(/[^\p{L}\d]/gu, '');
 const BULLET = /^[-•*–—·»«●○■▪◦+¢©®@>]$/;
 // Sichere Zeile: brauchbare Konfidenz, keine wackeligen Woerter, kein Salat
 function zeileSicher(ln) {
@@ -255,7 +256,8 @@ function seiteZuText(paras) {
     for (const ln of lines) {
       const sicher = zeileSicher(ln), s = (sicher ? '' : UNSICHER) + ln.ws.map(w => w.text).join(' ');
       out.push(s);
-      if (ln.bbox) ps.push({ x0: ln.bbox.x0, y0: ln.bbox.y0, x1: ln.bbox.x1, y1: ln.bbox.y1, sicher, first: s, last: s });
+      if (ln.bbox) ps.push({ x0: ln.bbox.x0, y0: ln.bbox.y0, x1: ln.bbox.x1, y1: ln.bbox.y1, sicher, first: s, last: s,
+        wb: ln.ws.filter(w => w.bbox).map(w => ({ n: nw(w.text), t: w.text, x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 })) });
     }
     if (out.length) absaetze.push(out.join('\n'));
   }
@@ -848,7 +850,13 @@ function analysiere(roh) {
   for (const d of defs.slice(0, 10)) karten.push({ vorne: (d.sind ? 'Was sind ' : 'Was ist ') + d.term + '?', hinten: d.satz, fach: 1 });
   for (const g of lk) { if (karten.length >= 22) break; karten.push({ vorne: g.gapT, hinten: g.ans + '\n' + g.t, fach: 1 }); }
 
-  return { titel, stichpunkte, fragen, karten };
+  // Schluesselbegriffe (fuer die Markierung im Foto): wiederkehrende Nomen in wichtigen Saetzen, Definitionsbegriffe, Luecken-Antworten
+  const bg = new Set();
+  for (const it of items) if (it.imp !== 'niedrig') for (const x of it.ws) if (istNomen(x) && freq[x.w.toLowerCase()] >= 2) bg.add(nw(x.w));
+  for (const d of defs) for (const x of woerter(d.term)) if (x.w.length >= 4 && !STOP.has(x.w.toLowerCase())) bg.add(nw(x.w));
+  for (const g of lk) bg.add(nw(g.ans));
+  bg.delete('');
+  return { titel, stichpunkte, fragen, karten, begriffe: [...bg] };
 }
 
 /* ---------- Antwort prüfen ---------- */
@@ -1021,8 +1029,13 @@ function auswerten() {
   if (!r || (!r.stichpunkte.length && !r.fragen.length)) { S.status = 'Aus diesem Text konnte nichts erstellt werden. Bitte mehr oder vollständigere Sätze eingeben.'; S.statusArt = 'err'; render(); return; }
   const b = { id: Date.now().toString(36), datum: new Date().toISOString(), titel: r.titel, stichpunkte: r.stichpunkte, fragen: r.fragen, karteikarten: r.karten, best: null };
   blaetter.unshift(b);
+  S.fotos = null;
+  if (S.seiten.length) {
+    const mm = berechneMarken(S.seiten, r);
+    if (mm.some(m => m.length)) S.fotos = { id: b.id, seiten: S.seiten.map((sp, i) => ({ cv: sp.cv, marks: mm[i] })), seite: 0, an: true, info: null };
+  }
   S.status = ''; S.seiten = []; S.sel = null; speichern();
-  oeffne(b);
+  oeffne(b, S.fotos ? 'foto' : 'stich');
 }
 
 function viewVerlauf() {
@@ -1044,20 +1057,82 @@ function viewVerlauf() {
             mk('button', { onclick: () => { delId = b.id; render(); }, 'aria-label': 'Löschen: ' + (b.titel || '') }, 'Löschen'))));
   }
 }
-function oeffne(b) { S.blatt = b; S.view = 'blatt'; S.tab = 'stich'; S.quiz = null; S.kartenIdx = -1; S.hinten = false; render(); }
+function oeffne(b, tab) { S.blatt = b; S.view = 'blatt'; S.tab = tab || 'stich'; S.quiz = null; S.kartenIdx = -1; S.hinten = false; render(); }
 function loesche(id) {
   delId = null;
   blaetter = blaetter.filter(b => b.id !== id);
   if (S.blatt && S.blatt.id === id) { S.blatt = null; S.quiz = null; }
+  if (S.fotos && S.fotos.id === id) S.fotos = null;
   speichern(); render();
 }
 
 function viewBlatt() {
   const b = S.blatt;
   main.append(mk('h2', null, b.titel || 'Arbeitsblatt'));
-  const T = [['stich', 'Stichpunkte'], ['quiz', 'Quiz'], ['karten', 'Karten']];
+  const hatFoto = !!(S.fotos && S.fotos.id === b.id);
+  const T = [...(hatFoto ? [['foto', 'Foto']] : []), ['stich', 'Stichpunkte'], ['quiz', 'Quiz'], ['karten', 'Karten']];
+  if (S.tab === 'foto' && !hatFoto) S.tab = 'stich';
   main.append(mk('div', { class: 'tabs' }, T.map(([k, l]) => mk('button', { 'aria-current': S.tab === k ? 'true' : 'false', onclick: () => { S.tab = k; render(); } }, l))));
-  if (S.tab === 'stich') tabStich(b); else if (S.tab === 'quiz') tabQuiz(b); else tabKarten(b);
+  if (S.tab === 'foto') tabFoto(b); else if (S.tab === 'stich') tabStich(b); else if (S.tab === 'quiz') tabQuiz(b); else tabKarten(b);
+}
+
+// Wichtige Stellen auf dem Foto: Zeilen aus wichtigen Stichpunkten + Schluesselbegriffe (Wort-Boxen)
+function berechneMarken(seiten, r) {
+  const rang = { hoch: 0, mittel: 1 };
+  const items = r.stichpunkte.filter(s => s.wichtigkeit in rang).sort((a, b) => rang[a.wichtigkeit] - rang[b.wichtigkeit]).map(s => ({ n: nw(s.text), s }));
+  const bg = new Set(r.begriffe || []);
+  return seiten.map(sp => {
+    const marks = [];
+    for (const e of sp.ps) {
+      const n = nw(String(e.first).replace(/^\[\?\]\s*/, ''));
+      if (n.length < 5) continue;
+      const it = items.find(i => i.n.includes(n)); if (!it) continue;
+      marks.push({ art: 'satz', imp: it.s.wichtigkeit, x0: e.x0, y0: e.y0, x1: e.x1, y1: e.y1, info: it.s.text });
+      for (const w of (e.wb || [])) if (w.n.length >= 3 && bg.has(w.n)) marks.push({ art: 'begriff', imp: it.s.wichtigkeit, x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, info: it.s.text, wort: w.t.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '') });
+    }
+    return marks;
+  });
+}
+function tabFoto() {
+  const F = S.fotos, sp = F.seiten[Math.min(F.seite, F.seiten.length - 1)];
+  const box = mk('div', { class: 'card' });
+  box.append(mk('p', { class: 'muted' }, 'Gelb = wichtiger Satz, orange unterstrichen = wichtiger Begriff. Tippe auf eine Markierung, dann siehst du den Stichpunkt dazu.'));
+  if (F.seiten.length > 1) box.append(mk('div', { class: 'row' }, F.seiten.map((_, i) => mk('button', { class: i === F.seite ? 'btn' : 'btn sek',
+    onclick: () => { F.seite = i; F.info = null; render(); } }, 'Seite ' + (i + 1)))));
+  const scale = Math.min(1, 1100 / sp.cv.width), cv = mk('canvas', { class: 'foto', role: 'img', 'aria-label': 'Foto mit markierten wichtigen Stellen' });
+  cv.width = Math.round(sp.cv.width * scale); cv.height = Math.round(sp.cv.height * scale);
+  const g = cv.getContext('2d');
+  const R = (m) => [m.x0 * scale, m.y0 * scale, (m.x1 - m.x0) * scale, (m.y1 - m.y0) * scale];
+  const zeichne = () => {
+    g.globalCompositeOperation = 'source-over'; g.clearRect(0, 0, cv.width, cv.height); g.drawImage(sp.cv, 0, 0, cv.width, cv.height);
+    if (!F.an) return;
+    g.globalCompositeOperation = 'multiply';
+    for (const m of sp.marks) if (m.art === 'satz') { g.fillStyle = m.imp === 'hoch' ? 'rgba(255,225,0,.7)' : 'rgba(255,240,110,.5)'; g.fillRect(...R(m)); }
+    for (const m of sp.marks) if (m.art === 'begriff') { g.fillStyle = 'rgba(255,140,0,.6)'; g.fillRect(...R(m)); }
+    g.globalCompositeOperation = 'source-over';
+    g.fillStyle = '#c2410c';
+    for (const m of sp.marks) if (m.art === 'begriff') { const [x, y, w, h] = R(m), d = Math.max(2, h * 0.08); g.fillRect(x, y + h - d, w, d); }
+    if (F.info) { const [x, y, w, h] = R(F.info.m); g.strokeStyle = '#dc2626'; g.lineWidth = 3; g.strokeRect(x - 2, y - 2, w + 4, h + 4); }
+  };
+  const info = mk('div', { class: 'note', role: 'status' });
+  const zeigeInfo = () => {
+    info.style.display = F.info ? '' : 'none'; info.textContent = '';
+    if (F.info) {
+      const m = F.info.m;
+      info.append(mk('b', null, m.art === 'begriff' ? 'Wichtiger Begriff: ' + m.wort : (m.imp === 'hoch' ? 'Sehr wichtig' : 'Wichtig')), mk('div', null, m.info));
+    }
+  };
+  cv.onclick = (e) => {
+    const bb = cv.getBoundingClientRect(), x = (e.clientX - bb.left) / bb.width * cv.width / scale, y = (e.clientY - bb.top) / bb.height * cv.height / scale;
+    const drin = (m) => x >= m.x0 && x <= m.x1 && y >= m.y0 && y <= m.y1;
+    const m = sp.marks.find(q => q.art === 'begriff' && drin(q)) || sp.marks.find(q => q.art === 'satz' && drin(q));
+    F.info = m ? { m } : null; zeichne(); zeigeInfo();
+  };
+  const bAn = mk('button', { class: 'btn sek' }, F.an ? 'Markierungen ausblenden' : 'Markierungen einblenden');
+  bAn.onclick = () => { F.an = !F.an; bAn.textContent = F.an ? 'Markierungen ausblenden' : 'Markierungen einblenden'; zeichne(); };
+  box.append(cv, bAn, info, mk('div', { class: 'muted' }, 'Das Foto bleibt nur, bis du die App schließt.'));
+  main.append(box);
+  zeichne(); zeigeInfo();
 }
 
 function tabStich(b) {

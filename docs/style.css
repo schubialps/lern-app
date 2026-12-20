@@ -53,7 +53,7 @@ textarea.gross{min-height:300px}
 .hist .row{margin-top:6px}
 .fb{margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--prisoft)}
 .tabs{display:flex;gap:6px;margin:6px 0 4px}
-.tabs button{flex:1;padding:8px 4px;font-size:15px}
+.tabs button{flex:1;padding:8px 2px;font-size:14px;min-width:0}
 .tabs button[aria-current=true]{background:var(--pri);color:var(--onpri);border-color:var(--pri)}
 nav{position:fixed;bottom:0;left:0;right:0;display:flex;justify-content:center;background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
 nav div{width:100%;max-width:480px;display:flex;gap:6px;padding:8px 14px}
