@@ -751,14 +751,14 @@ async function kameraStart() {
   const flash = mk('div', { class: 'kflash' });
   const thumb = mk('button', { class: 'kthumb', 'aria-label': 'Letzte Seite bearbeiten' });
   thumb.style.visibility = 'hidden';
-  const modeBtn = mk('button', { class: 'kmode' }, 'Auto');
+  const modeBtn = mk('button', { class: 'kmode' }, 'Manuell');
   const shutter = mk('button', { class: 'kshut', 'aria-label': 'Aufnehmen' });
   const fertig = mk('button', { class: 'kfertig' }, 'Fertig');
   const close = mk('button', { class: 'kclose', 'aria-label': 'Abbrechen' }, 'Abbrechen');
   const root = mk('div', { class: 'kam' }, stage, mk('div', { class: 'ktop' }, close, hint, modeBtn), flash,
     mk('div', { class: 'kbottom' }, thumb, shutter, fertig));
   document.body.append(root);
-  const k = kam = { stream, video, root, stage, poly, hint, flash, thumb, fertig, modeBtn, auto: true, quad: null, ref: null, seit: 0, sperre: Date.now() + 1200, timer: 0, tot: false, klein: document.createElement('canvas'), busy: false };
+  const k = kam = { stream, video, root, stage, poly, hint, flash, thumb, fertig, modeBtn, auto: false, quad: null, ref: null, seit: 0, sperre: Date.now() + 1200, timer: 0, tot: false, klein: document.createElement('canvas'), busy: false };
   const aktualisiere = () => {
     fertig.textContent = bilder.length ? 'Fertig (' + bilder.length + ')' : 'Fertig';
     fertig.disabled = !bilder.length;
@@ -1443,8 +1443,8 @@ function pruefe(eingabe, antwort, zahl) {
 /* ---------- Ansichten ---------- */
 function setNav() {
   const nav = $('#nav'); nav.replaceChildren();
-  const items = [['start', 'Start'], ['verlauf', 'Verlauf']];
-  if (S.blatt) items.splice(1, 0, ['blatt', 'Lernen']);
+  const items = [['start', 'Start'], ['lehr', 'Lehrplan'], ['verlauf', 'Verlauf']];
+  if (S.blatt) items.splice(2, 0, ['blatt', 'Lernen']);
   for (const [v, l] of items) nav.append(mk('button', { 'aria-current': (S.view === v || (v === 'start' && S.view === 'text')) ? 'true' : 'false',
     onclick: () => { if (S.busy) return; S.view = v; S.status = ''; render(); } }, l));
 }
@@ -1455,6 +1455,7 @@ function render() {
   else if (S.view === 'crop' && cropItem) viewCrop();
   else if (S.view === 'text') viewText();
   else if (S.view === 'verlauf') viewVerlauf();
+  else if (S.view === 'lehr' && window.LERNEN) window.LERNEN.view(main);
   else if (S.blatt) viewBlatt();
   else { S.view = 'start'; viewStart(); }
 }
@@ -1468,6 +1469,7 @@ function viewStart() {
     mk('li', null, 'Das Blatt soll das Bild füllen; scharf und nicht verwackelt.'))));
   main.append(mk('button', { class: 'btn big', disabled: dis, onclick: () => { kamZurueck = false; kameraStart(); } }, 'Blatt scannen'));
   main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => $('#gal').click() }, 'Aus Galerie wählen'));
+  main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => { S.view = 'lehr'; S.status = ''; render(); } }, 'Lernen nach Lehrplan (Vokabeln, Mathe, ...)'));
   main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => { S.view = 'text'; S.text = ''; S.status = ''; S.fromFoto = false; S.hinweis = ''; render(); } }, 'Text einfügen'));
   if (bilder.length) {
     main.append(mk('div', { class: 'thumbs' }, bilder.map((b, i) => mk('span', { onclick: () => { if (!S.busy) cropStart(b); } }, 'Seite ' + (i + 1) + ' (ändern)'))));
@@ -1851,6 +1853,7 @@ function dateien(e) {
 }
 $('#cam').addEventListener('change', dateien);
 $('#gal').addEventListener('change', dateien);
+window.LA = { mk, S, render: () => render(), mischen, pruefe, norm };
 lade();
 render();
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {

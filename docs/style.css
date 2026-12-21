@@ -96,3 +96,7 @@ nav button[aria-current=true]{color:var(--pri);background:var(--prisoft)}
 .erk-z,.erk-k{font-size:14px}
 .erk-g{font-size:13px;background:rgba(255,255,255,.55);border-radius:8px;padding:6px 8px;border-left:3px solid #7c3aed}
 .erk-m{font-size:14px;background:rgba(255,255,255,.7);border-radius:8px;padding:6px 8px;border:1px dashed currentColor}
+.vlist{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;font-size:14px}
+.vlist div:nth-child(odd){font-weight:600}
+.opt .prog{margin:8px 0 2px}
+.zurueck{background:transparent;border:0;color:var(--pri);font-weight:600;padding-left:0}

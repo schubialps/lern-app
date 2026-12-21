@@ -1,5 +1,5 @@
-const C = 'lernapp-v13';
-const A = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon.svg'];
+const C = 'lernapp-v15';
+const A = ['./', 'index.html', 'style.css', 'app.js', 'vokabeln.js', 'lehrplan.js', 'lernen.js', 'manifest.webmanifest', 'icon.svg'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(C).then(c => c.addAll(A)).then(() => self.skipWaiting()).catch(() => self.skipWaiting()));
 });
