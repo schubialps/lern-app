@@ -515,15 +515,16 @@ function fuegeEin(neu, si, rect) {
 const VOLL = () => [[0.03, 0.03], [0.97, 0.03], [0.97, 0.97], [0.03, 0.97]];
 const flaeche = (q) => { let s = 0; for (let i = 0; i < 4; i++) { const a = q[i], b = q[(i + 1) % 4]; s += a[0] * b[1] - b[0] * a[1]; } return Math.abs(s) / 2; };
 // Dokument-Ecken automatisch finden: helle Flaeche (Papier) gegen dunkleren Hintergrund; Ergebnis relativ 0..1 (OL, OR, UR, UL) oder null
-function findeEcken(base) {
+// Mehrere Schwellen werden probiert; gewertet wird die groesste Flaeche, die ein konvexes, gut gefuelltes Viereck bildet.
+function findeEcken(base, maxSeite) {
   try {
-    const sc = Math.min(1, 320 / Math.max(base.width, base.height));
+    const sc = Math.min(1, (maxSeite || 320) / Math.max(base.width, base.height));
     const w = Math.max(8, Math.round(base.width * sc)), h = Math.max(8, Math.round(base.height * sc)), n = w * h;
     const c = document.createElement('canvas'); c.width = w; c.height = h;
     const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(base, 0, 0, w, h);
     const p = g.getImageData(0, 0, w, h).data, gray = new Float32Array(n);
     for (let i = 0, j = 0; j < n; i += 4, j++) gray[j] = p[i] * 0.299 + p[i + 1] * 0.587 + p[i + 2] * 0.114;
-    const bl = lokalMittel(gray, w, h, 3), hist = new Array(256).fill(0);
+    const bl = lokalMittel(gray, w, h, w > 200 ? 3 : 2), hist = new Array(256).fill(0);
     for (let j = 0; j < n; j++) hist[Math.min(255, Math.max(0, Math.round(bl[j])))]++;
     let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
     let wB = 0, sB = 0, best = -1, thr = 128;
@@ -534,33 +535,48 @@ function findeEcken(base) {
       const d = sB / wB - (sum - sB) / wF, v = wB * wF * d * d;
       if (v > best) { best = v; thr = t; }
     }
-    const mask = new Uint8Array(n);
-    for (let j = 0; j < n; j++) mask[j] = bl[j] > thr ? 1 : 0;
-    const stack = new Int32Array(n);
-    let top = null, topN = 0;
-    for (let s0 = 0; s0 < n; s0++) {
-      if (mask[s0] !== 1) continue;
-      let sp = 0, cnt = 0; stack[sp++] = s0; mask[s0] = 2;
-      let tl = [0, 1e9], tr = [0, -1e9], br = [0, -1e9], bll = [0, 1e9]; // [Index, Wert]
-      let pt = { tl: null, tr: null, br: null, bl: null };
-      while (sp) {
-        const j = stack[--sp], x = j % w, y = (j - x) / w; cnt++;
-        const a = x + y, d = x - y;
-        if (a < tl[1]) { tl = [j, a]; pt.tl = [x, y]; }
-        if (a > br[1]) { br = [j, a]; pt.br = [x, y]; }
-        if (d > tr[1]) { tr = [j, d]; pt.tr = [x, y]; }
-        if (d < bll[1]) { bll = [j, d]; pt.bl = [x, y]; }
-        if (x > 0 && mask[j - 1] === 1) { mask[j - 1] = 2; stack[sp++] = j - 1; }
-        if (x < w - 1 && mask[j + 1] === 1) { mask[j + 1] = 2; stack[sp++] = j + 1; }
-        if (y > 0 && mask[j - w] === 1) { mask[j - w] = 2; stack[sp++] = j - w; }
-        if (y < h - 1 && mask[j + w] === 1) { mask[j + w] = 2; stack[sp++] = j + w; }
+    const stack = new Int32Array(n), mask = new Uint8Array(n);
+    const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    const versuch = (T) => {
+      for (let j = 0; j < n; j++) mask[j] = bl[j] > T ? 1 : 0;
+      let top = null, topN = 0;
+      for (let s0 = 0; s0 < n; s0++) {
+        if (mask[s0] !== 1) continue;
+        let sp = 0, cnt = 0; stack[sp++] = s0; mask[s0] = 2;
+        let tl = 1e9, tr = -1e9, br = -1e9, bll = 1e9;
+        const pt = { tl: null, tr: null, br: null, bl: null };
+        while (sp) {
+          const j = stack[--sp], x = j % w, y = (j - x) / w; cnt++;
+          const a = x + y, d = x - y;
+          if (a < tl) { tl = a; pt.tl = [x, y]; }
+          if (a > br) { br = a; pt.br = [x, y]; }
+          if (d > tr) { tr = d; pt.tr = [x, y]; }
+          if (d < bll) { bll = d; pt.bl = [x, y]; }
+          if (x > 0 && mask[j - 1] === 1) { mask[j - 1] = 2; stack[sp++] = j - 1; }
+          if (x < w - 1 && mask[j + 1] === 1) { mask[j + 1] = 2; stack[sp++] = j + 1; }
+          if (y > 0 && mask[j - w] === 1) { mask[j - w] = 2; stack[sp++] = j - w; }
+          if (y < h - 1 && mask[j + w] === 1) { mask[j + w] = 2; stack[sp++] = j + w; }
+        }
+        if (cnt <= topN || cnt < n * 0.1 || !pt.tl || !pt.tr || !pt.br || !pt.bl) continue;
+        const P = [pt.tl, pt.tr, pt.br, pt.bl];
+        const q = P.map(([x, y]) => [Math.min(1, Math.max(0, (x + 0.5) / w)), Math.min(1, Math.max(0, (y + 0.5) / h))]);
+        const fl = flaeche(q) * n;
+        // konvex (alle Drehrichtungen gleich) und Flaeche zu mindestens 62 % gefuellt
+        let pos = 0, neg = 0;
+        for (let i = 0; i < 4; i++) { const cr = cross(P[i], P[(i + 1) % 4], P[(i + 2) % 4]); if (cr > 0) pos++; else if (cr < 0) neg++; }
+        if ((pos && neg) || fl < 1 || cnt / fl < 0.62) continue;
+        top = q; topN = cnt;
       }
-      if (cnt > topN) { topN = cnt; top = pt; }
+      return top ? { q: top, n: topN } : null;
+    };
+    let res = null;
+    for (const T of [thr, thr + 14, thr - 14]) {
+      const r = versuch(Math.min(250, Math.max(5, T)));
+      if (r && (!res || r.n > res.n * 1.0)) { res = r; if (T === thr) break; }
     }
-    if (!top || topN > n * 0.97 || topN < n * 0.12) return null;
-    const q = [top.tl, top.tr, top.br, top.bl].map(([x, y]) => [Math.min(1, Math.max(0, (x + 0.5) / w)), Math.min(1, Math.max(0, (y + 0.5) / h))]);
-    if (flaeche(q) < 0.15) return null;
-    return q;
+    if (!res || res.n > n * 0.97) return null;
+    if (flaeche(res.q) < 0.12) return null;
+    return res.q;
   } catch (e) { return null; }
 }
 // Perspektivische Entzerrung: Viereck q (relativ) im Quellbild -> Rechteck W x H (bilinear)
@@ -660,6 +676,16 @@ function cropVorschau() {
   c.className = 'foto'; c.style.touchAction = 'auto';
   return c;
 }
+function cropVerlassen(ok) {
+  if (cropItem && ok) {
+    try {
+      const sm = cropCv ? cropCv._base : gedrehtCanvas(cropBmp, cropItem.rot || 0, 700, false), q = cropItem.quad || VOLL(), [tw, th] = zielGroesse(q, sm.width, sm.height, 160, 1);
+      const t = filterAnwenden(entzerre(sm, q, tw, th), cropItem.filter || 'scan'); t.className = 'kthumbimg'; cropItem._thumb = t;
+    } catch (e) { cropItem._thumb = null; }
+  }
+  cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; S.status = ''; render();
+  if (kamZurueck) kameraZuruecknehmen();
+}
 function cropFertig() {
   const q = cropItem.quad;
   if (flaeche(q) < 0.04) { S.status = 'Die vier Ecken liegen zu eng zusammen. Ziehe sie an die Ecken des Blattes.'; S.statusArt = 'err'; render(); return; }
@@ -667,7 +693,7 @@ function cropFertig() {
   const voll = q.every(([x, y], i) => Math.abs(x - V[i][0]) < 0.05 && Math.abs(y - V[i][1]) < 0.05);
   if (voll) cropItem.quad = null;
   if (!bilder.includes(cropItem)) bilder.push(cropItem);
-  cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; S.status = ''; render();
+  cropVerlassen(true);
 }
 function viewCrop() {
   main.append(mk('h2', null, 'Blatt scannen'));
@@ -686,9 +712,133 @@ function viewCrop() {
   main.append(mk('div', { class: 'row2 filt' }, [['scan', 'Scan (empfohlen)'], ['sw', 'Schwarz-Weiß'], ['orig', 'Original behalten']].map(([k, l]) =>
     mk('button', { class: cropItem.filter === k ? 'btn' : 'btn sek', 'aria-pressed': cropItem.filter === k ? 'true' : 'false', onclick: () => { cropItem.filter = k; render(); } }, l))));
   main.append(mk('button', { class: 'btn big', onclick: cropFertig }, 'Fertig'));
-  main.append(mk('button', { class: 'btn sek', onclick: () => { cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; S.status = ''; render(); } }, 'Abbrechen'));
+  if (bilder.includes(cropItem)) main.append(mk('button', { class: 'btn bad', onclick: () => { bilder = bilder.filter(b => b !== cropItem); cropVerlassen(false); } }, 'Seite löschen'));
+  main.append(mk('button', { class: 'btn sek', onclick: () => cropVerlassen(false) }, 'Abbrechen'));
   const sb = statusBox(); if (sb) main.append(sb);
 }
+
+/* ---------- Kamera-Scanner (Live-Kamera, Blatt erkennen, automatisch ausloesen) ---------- */
+let kam = null, kamZurueck = false;
+const kameraMoeglich = () => !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.isSecureContext !== false);
+function kameraStop() {
+  const k = kam; kam = null;
+  if (!k) return;
+  k.tot = true; clearTimeout(k.timer);
+  try { k.stream.getTracks().forEach(t => t.stop()); } catch (e) { /* egal */ }
+  try { k.video.srcObject = null; } catch (e) { /* egal */ }
+  k.root.remove();
+}
+function kameraZuruecknehmen() { kamZurueck = false; kameraStart(); }
+async function kameraStart() {
+  if (kam) return;
+  if (bilder.length >= 8) { S.status = 'Maximal 8 Seiten.'; S.statusArt = 'err'; render(); return; }
+  if (!kameraMoeglich()) { $('#cam').click(); return; }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 3072 } } });
+  } catch (e) {
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true }); }
+    catch (e2) { S.status = 'Kamera nicht verfügbar. Erlaube den Kamerazugriff oder nimm ein Foto mit der Kamera-App auf.'; S.statusArt = 'err'; render(); $('#cam').click(); return; }
+  }
+  const video = mk('video', { playsinline: true, muted: true, autoplay: true });
+  video.muted = true; video.srcObject = stream;
+  const stage = mk('div', { class: 'kstage' }, video);
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 1 1'); svg.setAttribute('preserveAspectRatio', 'none'); svg.setAttribute('class', 'kquad');
+  const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+  poly.setAttribute('points', ''); poly.setAttribute('class', 'kpoly'); svg.append(poly); stage.append(svg);
+  const hint = mk('div', { class: 'khint', role: 'status' }, 'Kamera über das Dokument halten');
+  const flash = mk('div', { class: 'kflash' });
+  const thumb = mk('button', { class: 'kthumb', 'aria-label': 'Letzte Seite bearbeiten' });
+  thumb.style.visibility = 'hidden';
+  const modeBtn = mk('button', { class: 'kmode' }, 'Auto');
+  const shutter = mk('button', { class: 'kshut', 'aria-label': 'Aufnehmen' });
+  const fertig = mk('button', { class: 'kfertig' }, 'Fertig');
+  const close = mk('button', { class: 'kclose', 'aria-label': 'Abbrechen' }, 'Abbrechen');
+  const root = mk('div', { class: 'kam' }, stage, mk('div', { class: 'ktop' }, close, hint, modeBtn), flash,
+    mk('div', { class: 'kbottom' }, thumb, shutter, fertig));
+  document.body.append(root);
+  const k = kam = { stream, video, root, stage, poly, hint, flash, thumb, fertig, modeBtn, auto: true, quad: null, ref: null, seit: 0, sperre: Date.now() + 1200, timer: 0, tot: false, klein: document.createElement('canvas'), busy: false };
+  const aktualisiere = () => {
+    fertig.textContent = bilder.length ? 'Fertig (' + bilder.length + ')' : 'Fertig';
+    fertig.disabled = !bilder.length;
+  };
+  const letzte = () => {
+    const b = bilder[bilder.length - 1];
+    if (b && b._thumb) { thumb.replaceChildren(b._thumb); thumb.style.visibility = ''; } else thumb.style.visibility = 'hidden';
+  };
+  aktualisiere(); letzte();
+  const layout = () => {
+    if (k.tot) return;
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return;
+    const r = root.getBoundingClientRect(), s = Math.min(r.width / vw, r.height / vh);
+    stage.style.width = Math.round(vw * s) + 'px'; stage.style.height = Math.round(vh * s) + 'px';
+  };
+  const zeigeQuad = (q, stabil) => {
+    if (!q) { poly.setAttribute('points', ''); return; }
+    poly.setAttribute('points', q.map(([x, y]) => x.toFixed(4) + ',' + y.toFixed(4)).join(' '));
+    poly.classList.toggle('ok', !!stabil);
+  };
+  const nah = (a, b) => { let m = 0; for (let i = 0; i < 4; i++) m = Math.max(m, Math.hypot(a[i][0] - b[i][0], a[i][1] - b[i][1])); return m; };
+  const tick = () => {
+    if (k.tot) return;
+    k.timer = setTimeout(tick, 200);
+    if (k.busy || video.readyState < 2 || !video.videoWidth) return;
+    layout();
+    const kl = k.klein, sc = Math.min(1, 192 / Math.max(video.videoWidth, video.videoHeight));
+    kl.width = Math.round(video.videoWidth * sc); kl.height = Math.round(video.videoHeight * sc);
+    kl.getContext('2d', { willReadFrequently: true }).drawImage(video, 0, 0, kl.width, kl.height);
+    const q = findeEcken(kl, 192);
+    const jetzt = Date.now();
+    if (!q) { k.quad = null; k.ref = null; zeigeQuad(null); hint.textContent = 'Kamera über das Dokument halten'; return; }
+    // Viereck glaetten, damit es ruhig wirkt
+    k.quad = k.quad ? q.map((pt, i) => [k.quad[i][0] * 0.4 + pt[0] * 0.6, k.quad[i][1] * 0.4 + pt[1] * 0.6]) : q;
+    if (!k.ref || nah(k.ref, k.quad) > 0.045) { k.ref = k.quad.map(p => p.slice()); k.seit = jetzt; }
+    const dauer = jetzt - k.seit, stabil = dauer > 350;
+    zeigeQuad(k.quad, stabil);
+    if (!k.auto) { hint.textContent = 'Dokument erkannt – Auslöser drücken'; return; }
+    if (jetzt < k.sperre) { hint.textContent = 'Nächste Seite ins Bild halten'; return; }
+    hint.textContent = stabil ? 'Ruhig halten …' : 'Dokument erkannt';
+    if (dauer >= 1000) aufnehmen(true);
+  };
+  const aufnehmen = async (mitQuad) => {
+    if (k.tot || k.busy || video.readyState < 2) return;
+    if (bilder.length >= 8) { hint.textContent = 'Maximal 8 Seiten.'; return; }
+    k.busy = true;
+    try {
+      const vw = video.videoWidth, vh = video.videoHeight, c = document.createElement('canvas');
+      c.width = vw; c.height = vh; c.getContext('2d').drawImage(video, 0, 0, vw, vh);
+      let q = mitQuad && k.quad ? k.quad.map(p => p.slice()) : null;
+      if (!q) q = findeEcken(c, 320);
+      const blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.92));
+      if (!blob || k.tot) { k.busy = false; return; }
+      const item = { file: blob, rot: 0, quad: q || VOLL(), filter: 'scan' };
+      // Miniatur: entzerrt + Scan-Filter
+      try {
+        const sm = gedrehtCanvas(c, 0, 700, false), [tw, th] = zielGroesse(item.quad, sm.width, sm.height, 160, 1);
+        const t = filterAnwenden(entzerre(sm, item.quad, tw, th), 'scan'); t.className = 'kthumbimg'; item._thumb = t;
+      } catch (e) { /* ohne Miniatur */ }
+      bilder.push(item);
+      flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
+      thumb.classList.remove('pop'); void thumb.offsetWidth; thumb.classList.add('pop');
+      aktualisiere(); letzte();
+      k.quad = null; k.ref = null; zeigeQuad(null); k.sperre = Date.now() + 2500; hint.textContent = 'Seite ' + bilder.length + ' gescannt';
+    } catch (e) { hint.textContent = 'Aufnahme fehlgeschlagen. Bitte noch einmal.'; }
+    k.busy = false;
+  };
+  modeBtn.onclick = () => { k.auto = !k.auto; modeBtn.textContent = k.auto ? 'Auto' : 'Manuell'; k.ref = null; k.sperre = Date.now() + 800; };
+  shutter.onclick = () => aufnehmen(!!k.quad);
+  close.onclick = () => { kameraStop(); S.view = 'start'; render(); };
+  fertig.onclick = () => { kameraStop(); S.view = 'start'; S.status = ''; render(); if (bilder.length) texterkennung(); };
+  thumb.onclick = () => { const b = bilder[bilder.length - 1]; if (!b) return; kameraStop(); kamZurueck = true; cropStart(b); };
+  video.addEventListener('loadedmetadata', layout);
+  window.addEventListener('resize', layout);
+  try { await video.play(); } catch (e) { /* autoplay */ }
+  tick();
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) kameraStop(); });
+window.addEventListener('pagehide', kameraStop);
 
 /* ---------- Auswertung (regelbasiert) ---------- */
 const STOP = new Set(('der die das den dem des ein eine einer einem einen eines und oder aber auch als wie wenn dass daß weil denn doch noch nur schon sehr mehr ' +
@@ -915,7 +1065,7 @@ function wichtigkeit(it, freq) {
 }
 
 function luecke(it, freq) {
-  const t = it.t, cands = [];
+  const t = ohnePraefix(it.t), cands = [];
   const re = /\d[\d.,]*\d|\d/g; let m;
   while ((m = re.exec(t))) cands.push({ w: m[0], s: 6, zahl: true, nomen: false });
   for (const x of it.ws) if (istNomen(x)) cands.push({ w: x.w, s: (freq[x.w.toLowerCase()] || 1) * 2 + Math.min(x.w.length, 12) / 3, zahl: false, nomen: true });
@@ -956,6 +1106,240 @@ function ablenker(g, pools) {
   return out.map(w => [w, Math.abs(w.length - g.ans.length) + Math.random() * 4]).sort((a, b) => a[1] - b[1]).slice(0, 3).map(x => x[0]);
 }
 
+/* ---------- Erklaerkarten (regelbasiert, ohne KI) ---------- */
+const GLOSSAR = {
+  chlorophyll: 'Chlorophyll ist der grüne Farbstoff in Pflanzen. Er fängt Sonnenlicht ein, damit die Pflanze daraus Energie gewinnen kann.',
+  photosynthese: 'Bei der Photosynthese stellen Pflanzen aus Wasser, Kohlenstoffdioxid und Licht Traubenzucker (Glucose) her. Dabei entsteht Sauerstoff.',
+  chloroplast: 'Chloroplasten sind kleine grüne Bauteile in Pflanzenzellen. In ihnen läuft die Photosynthese ab.',
+  chloroplasten: 'Chloroplasten sind kleine grüne Bauteile in Pflanzenzellen. In ihnen läuft die Photosynthese ab.',
+  glucose: 'Glucose ist Traubenzucker. Er dient Lebewesen als Energiequelle.',
+  sauerstoff: 'Sauerstoff (O2) ist ein Gas in der Luft. Fast alle Lebewesen brauchen es zum Atmen.',
+  kohlenstoffdioxid: 'Kohlenstoffdioxid (CO2) ist ein Gas in der Luft. Pflanzen nehmen es auf, Menschen und Tiere atmen es aus.',
+  zelle: 'Die Zelle ist der kleinste Baustein aller Lebewesen.',
+  zellkern: 'Der Zellkern steuert die Zelle und enthält die Erbinformation.',
+  zellwand: 'Die Zellwand gibt Pflanzenzellen Halt und Form.',
+  zellmembran: 'Die Zellmembran umgibt die Zelle und bestimmt, was hinein und hinaus darf.',
+  mitochondrien: 'Mitochondrien sind die Kraftwerke der Zelle. Sie liefern Energie.',
+  vakuole: 'Die Vakuole ist ein Speicherraum in der Pflanzenzelle, gefüllt mit Zellsaft.',
+  zellatmung: 'Bei der Zellatmung verbrennt die Zelle Traubenzucker mit Sauerstoff und gewinnt so Energie.',
+  enzym: 'Enzyme sind Helfer-Stoffe, die Vorgänge im Körper beschleunigen, zum Beispiel die Verdauung.',
+  enzyme: 'Enzyme sind Helfer-Stoffe, die Vorgänge im Körper beschleunigen, zum Beispiel die Verdauung.',
+  eiweiss: 'Eiweiße (Proteine) sind Baustoffe für Muskeln und Körperzellen.',
+  protein: 'Proteine (Eiweiße) sind Baustoffe für Muskeln und Körperzellen.',
+  vitamine: 'Vitamine sind lebenswichtige Stoffe, die der Körper in kleinen Mengen braucht.',
+  dna: 'Die DNA ist der Bauplan eines Lebewesens. Sie liegt im Zellkern.',
+  gen: 'Ein Gen ist ein Abschnitt der DNA mit einer Bauanleitung, zum Beispiel für ein Merkmal.',
+  gene: 'Gene sind Abschnitte der DNA mit Bauanleitungen für Merkmale.',
+  chromosom: 'Chromosomen sind aufgewickelte DNA-Stränge im Zellkern.',
+  chromosomen: 'Chromosomen sind aufgewickelte DNA-Stränge im Zellkern.',
+  evolution: 'Evolution heißt: Lebewesen verändern sich über sehr lange Zeit und passen sich an ihre Umwelt an.',
+  ökosystem: 'Ein Ökosystem ist ein Lebensraum mit allen Lebewesen, die dort leben, und ihrer Umgebung.',
+  nahrungskette: 'Eine Nahrungskette zeigt, wer wen frisst: Pflanze, Pflanzenfresser, Fleischfresser.',
+  produzenten: 'Produzenten sind Pflanzen. Sie stellen ihre Nahrung selbst her.',
+  konsumenten: 'Konsumenten sind Tiere. Sie fressen andere Lebewesen.',
+  destruenten: 'Destruenten (Pilze, Bakterien) zersetzen Totes zu Humus.',
+  säugetiere: 'Säugetiere haben Fell, sind warmblütig und säugen ihre Jungen mit Milch.',
+  atom: 'Ein Atom ist ein winziger Baustein aller Stoffe.',
+  atome: 'Atome sind winzige Bausteine aller Stoffe.',
+  molekül: 'Ein Molekül entsteht, wenn sich mehrere Atome verbinden.',
+  moleküle: 'Moleküle entstehen, wenn sich mehrere Atome verbinden.',
+  element: 'Ein chemisches Element besteht nur aus einer Sorte Atome, zum Beispiel Eisen oder Sauerstoff.',
+  elektron: 'Elektronen sind winzige, negativ geladene Teilchen. Sie kreisen um den Atomkern.',
+  elektronen: 'Elektronen sind winzige, negativ geladene Teilchen. Sie kreisen um den Atomkern.',
+  proton: 'Protonen sind positiv geladene Teilchen im Atomkern.',
+  protonen: 'Protonen sind positiv geladene Teilchen im Atomkern.',
+  neutron: 'Neutronen sind Teilchen im Atomkern ohne Ladung.',
+  neutronen: 'Neutronen sind Teilchen im Atomkern ohne Ladung.',
+  ion: 'Ein Ion ist ein Atom mit elektrischer Ladung, weil es Elektronen abgegeben oder aufgenommen hat.',
+  ionen: 'Ionen sind geladene Atome, weil sie Elektronen abgegeben oder aufgenommen haben.',
+  säure: 'Säuren schmecken sauer und haben einen pH-Wert unter 7. Beispiel: Zitronensaft.',
+  säuren: 'Säuren schmecken sauer und haben einen pH-Wert unter 7.',
+  base: 'Basen (Laugen) fühlen sich seifig an und haben einen pH-Wert über 7.',
+  lauge: 'Laugen sind Basen: pH-Wert über 7, fühlen sich seifig an.',
+  ph: 'Der pH-Wert zeigt, wie sauer oder basisch etwas ist: unter 7 sauer, 7 neutral, über 7 basisch.',
+  katalysator: 'Ein Katalysator beschleunigt eine chemische Reaktion, ohne selbst verbraucht zu werden.',
+  oxidation: 'Bei einer Oxidation verbindet sich ein Stoff mit Sauerstoff, zum Beispiel beim Rosten.',
+  reaktion: 'Bei einer chemischen Reaktion entstehen aus Stoffen neue Stoffe mit neuen Eigenschaften.',
+  gemisch: 'Ein Gemisch besteht aus mehreren Stoffen, die man wieder trennen kann.',
+  lösung: 'Eine Lösung entsteht, wenn sich ein Stoff in einer Flüssigkeit gleichmäßig verteilt, zum Beispiel Salz in Wasser.',
+  verdunstung: 'Bei der Verdunstung wird Wasser zu unsichtbarem Wasserdampf.',
+  kondensation: 'Bei der Kondensation wird Gas wieder flüssig, zum Beispiel Tau am Glas.',
+  energie: 'Energie ist die Fähigkeit, etwas zu bewegen, zu erwärmen oder zum Leuchten zu bringen.',
+  kraft: 'Eine Kraft kann etwas bewegen, bremsen, verformen oder in eine andere Richtung lenken. Sie wird in Newton (N) gemessen.',
+  masse: 'Die Masse sagt, wie viel Stoff in einem Körper steckt. Sie wird in Kilogramm gemessen.',
+  dichte: 'Die Dichte sagt, wie schwer ein Stoff bei gleichem Volumen ist.',
+  geschwindigkeit: 'Die Geschwindigkeit sagt, wie weit etwas in einer bestimmten Zeit kommt, zum Beispiel km pro Stunde.',
+  beschleunigung: 'Beschleunigung heißt: Die Geschwindigkeit wird größer oder kleiner.',
+  reibung: 'Reibung bremst Bewegungen, wo sich zwei Oberflächen berühren.',
+  gewicht: 'Die Gewichtskraft ist die Kraft, mit der die Erde einen Körper nach unten zieht.',
+  druck: 'Druck ist die Kraft, die auf eine bestimmte Fläche wirkt.',
+  temperatur: 'Die Temperatur zeigt, wie warm oder kalt etwas ist.',
+  wärme: 'Wärme ist Energie, die von warmen zu kalten Dingen fließt.',
+  spannung: 'Die elektrische Spannung (Volt) ist der Antrieb für den Strom.',
+  stromstärke: 'Die Stromstärke (Ampere) sagt, wie viel Strom fließt.',
+  widerstand: 'Der elektrische Widerstand (Ohm) bremst den Strom.',
+  stromkreis: 'Ein Stromkreis ist ein geschlossener Weg, auf dem Strom fließen kann.',
+  magnet: 'Ein Magnet zieht Eisen an und hat einen Nordpol und einen Südpol.',
+  schall: 'Schall sind Schwingungen, die sich durch Luft oder andere Stoffe ausbreiten.',
+  frequenz: 'Die Frequenz sagt, wie oft etwas pro Sekunde schwingt (Einheit Hertz).',
+  licht: 'Licht ist Strahlung, die wir sehen können. Es breitet sich geradlinig aus.',
+  schwerkraft: 'Die Schwerkraft zieht alle Körper zur Erde.',
+  gravitation: 'Gravitation ist die Anziehung zwischen Körpern mit Masse.',
+  atmosphäre: 'Die Atmosphäre ist die Lufthülle um die Erde.',
+  klima: 'Das Klima ist das typische Wetter einer Region über viele Jahre.',
+  wetter: 'Das Wetter ist der Zustand der Luft an einem Ort zu einer bestimmten Zeit.',
+  treibhauseffekt: 'Beim Treibhauseffekt halten Gase in der Luft Wärme fest, sodass die Erde sich erwärmt.',
+  erosion: 'Erosion heißt: Wind und Wasser tragen Gestein und Boden langsam ab.',
+  verwitterung: 'Verwitterung zerkleinert Gestein durch Frost, Hitze, Wasser und Pflanzen.',
+  vulkan: 'Ein Vulkan ist eine Öffnung der Erdkruste, aus der Magma als Lava austritt.',
+  magma: 'Magma ist flüssiges, heißes Gestein im Erdinneren.',
+  lava: 'Lava ist Magma, das aus einem Vulkan an die Oberfläche tritt.',
+  erdbeben: 'Ein Erdbeben ist ein Zittern der Erde, wenn sich Gesteinsplatten ruckartig bewegen.',
+  kontinent: 'Ein Kontinent ist ein riesiges Festland, zum Beispiel Europa oder Afrika.',
+  plattentektonik: 'Die Erdkruste besteht aus großen Platten, die sich langsam bewegen.',
+  breitenkreis: 'Breitenkreise verlaufen waagerecht um die Erde, der Äquator ist der längste.',
+  äquator: 'Der Äquator ist der Breitenkreis in der Mitte der Erde.',
+  einwohner: 'Einwohner sind die Menschen, die an einem Ort leben.',
+  demokratie: 'In einer Demokratie bestimmt das Volk durch Wahlen mit, wer regiert.',
+  diktatur: 'In einer Diktatur herrscht eine Person oder Gruppe ohne freie Wahlen.',
+  revolution: 'Eine Revolution ist ein gewaltsamer oder schneller Umsturz der bisherigen Ordnung.',
+  mittelalter: 'Das Mittelalter dauerte etwa von 500 bis 1500 nach Christus.',
+  reformation: 'Die Reformation war im 16. Jahrhundert eine Erneuerungsbewegung der Kirche, ausgelöst durch Martin Luther.',
+  industrialisierung: 'Die Industrialisierung bedeutet: Maschinen und Fabriken ersetzen Handarbeit.',
+  feudalismus: 'Im Feudalismus gaben Herren Land an Vasallen und bekamen dafür Dienste.',
+  kolonie: 'Eine Kolonie ist ein Gebiet, das von einem fremden Staat beherrscht wird.',
+  verfassung: 'Die Verfassung ist das wichtigste Gesetz eines Staates.'
+};
+const SIGNALPRAEFIX = /^\s*(?:[-•*]\s*)?(?:wichtig|merke|merksatz|merke dir|achtung|definition|regel|hinweis|tipp|beachte)\s*[:!\-–—]+\s*/i;
+const FUNKVERB = 'dient|dienen|sorgt|sorgen|fängt|fangen|wandelt|wandeln|speichert|speichern|transportiert|transportieren|schützt|schützen|steuert|steuern|erzeugt|erzeugen|produziert|produzieren|bildet|bilden|ermöglicht|ermöglichen|bewirkt|bewirken|enthält|enthalten|nimmt|nehmen|gibt|geben|leitet|leiten|verbindet|verbinden|bestimmt|bestimmen|regelt|regeln|liefert|liefern|zersetzt|zersetzen|verbrennt|verbrennen|nutzt|nutzen|braucht|brauchen|hält|halten|trennt|trennen|zeigt|zeigen|misst|messen';
+const VERBEN_ALLE = new RegExp('^(?:' + FUNKVERB + ')$', 'i');
+const EINFACH = [[/\bbezeichnet man als\b/gi, 'heißt'], [/\bmit Hilfe von\b/gi, 'mit'], [/\bfindet\b(.*?)\bstatt\b/gi, 'läuft$1ab'],
+  [/\bwird\b(.*?)\bhergestellt\b/gi, 'wird$1gemacht'], [/\bbeträgt\b/gi, 'ist'], [/\bermöglicht\b/gi, 'macht möglich:'], [/\bdient als\b/gi, 'ist da als'],
+  [/\bdient zur\b/gi, 'ist da für die'], [/\bdient dem\b/gi, 'ist dafür da:'], [/\bbesteht aus\b/gi, 'besteht aus'], [/\bDabei\b/g, 'Dabei passiert:']];
+const ohnePraefix = (t) => String(t).replace(SIGNALPRAEFIX, '').replace(/^\s*[-•*]\s*/, '').trim();
+const ohnePunkt = (t) => t.replace(/[.!?]+["“”«»)]*$/, '').trim();
+const kleinAnf = (s) => /^(?:Der|Die|Das|Ein|Eine|Dem|Den|Es|Man|Sie|Er)\b/.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : s;
+const mitPunkt = (s) => /[.!?]$/.test(s) ? s : s + '.';
+
+function subjektVon(t) {
+  const ws = t.split(/\s+/); const out = [];
+  for (let i = 0; i < ws.length && i < 5; i++) {
+    const w = ws[i].replace(RAND, '');
+    if (i > 0 && (VERB.has(w.toLowerCase()) || VERBEN_ALLE.test(w) || /,$/.test(ws[i - 1]))) break;
+    if (i > 0 && /^(?:in|im|bei|mit|von|nach|aus|auf|für|durch|wird|werden)$/i.test(w)) break;
+    out.push(ws[i].replace(/[,;:]+$/, ''));
+    if (/[,;:]$/.test(ws[i])) break;
+  }
+  return out.join(' ').replace(RAND, '');
+}
+function gKern(s) { // Nomen ohne Artikel, kleingeschrieben fuer Vergleich
+  return s.replace(/^(?:der|die|das|ein|eine|den|dem)\s+/i, '');
+}
+function glossarFinde(t) {
+  const out = [], seen = new Set();
+  for (const x of woerter(t)) {
+    const l = x.w.toLowerCase();
+    let e = GLOSSAR[l];
+    if (!e && l.length > 6) { // Fugen-/Endungsformen, z.B. Chloroplasten, Photosynthesen
+      const k = Object.keys(GLOSSAR).find(k2 => k2.length >= 6 && (l.startsWith(k2) && l.length - k2.length <= 2));
+      if (k) e = GLOSSAR[k];
+    }
+    if (e && !seen.has(e)) { seen.add(e); out.push({ begriff: x.w, text: e }); }
+  }
+  return out.slice(0, 2);
+}
+function erklaere(it, items, freq) {
+  const clean = ohnePunkt(ohnePraefix(it.t));
+  if (!clean || clean.length < 6) return null;
+  const ws = clean.split(/\s+/);
+  let typ = 'info', frage = '', antwort = '', einfach = '', merke = '', term = '', m;
+  const d = definition(clean + '.');
+  if (d) {
+    typ = 'def'; term = d.term;
+    frage = (d.sind ? 'Was sind ' : 'Was ist ') + d.term + '?'; antwort = mitPunkt(d.def);
+    einfach = gross(d.term) + (d.sind ? ' sind ' : ' ist ') + kleinAnf(d.def.replace(/\.$/, '')) + '.';
+    merke = gross(d.term) + ' = ' + kleinAnf(d.def).replace(/\.$/, '').split(/\s+/).slice(0, 8).join(' ');
+  } else if ((m = clean.match(/^(.{3,}?)\s*,?\s+\b(weil|da)\b\s+(.{4,})$/i)) && !/^(weil|da)$/i.test(m[1])) {
+    typ = 'warum'; term = subjektVon(m[1]);
+    const wm = m[1].match(/^(\S+(?:\s\S+)?)\s+(ist|sind|hat|haben|wird|werden|kann|können|muss|müssen)\s+(.+)$/i);
+    frage = wm ? 'Warum ' + wm[2] + ' ' + kleinAnf(wm[1]) + ' ' + wm[3] + '?' : 'Warum gilt: ' + kleinAnf(m[1]) + '?'; antwort = 'Weil ' + kleinAnf(m[3]) + '.';
+    einfach = gross(kleinAnf(m[1])) + '. Der Grund dafür: weil ' + kleinAnf(m[3]) + '.';
+    merke = 'Weil ' + kleinAnf(m[3]).split(/\s+/).slice(0, 7).join(' ') + ' → ' + kleinAnf(m[1]).split(/\s+/).slice(0, 6).join(' ');
+  } else if ((m = clean.match(/^(.{3,}?)\s*[,.]?\s*\b(deshalb|daher|deswegen|dadurch)\b\s+(.{4,})$/i)) ||
+             (m = clean.match(/^(.{3,}?)\s+(?:führt|führen)\s+zu\s+(.{3,})$/i))) {
+    typ = 'folge'; const ursache = m[1], folge = m[m.length - 1]; term = subjektVon(ursache);
+    frage = 'Was folgt daraus, dass ' + kleinAnf(ursache) + '?'; antwort = gross(kleinAnf(folge)) + '.';
+    einfach = 'Ursache: ' + kleinAnf(ursache) + '. Folge: ' + kleinAnf(folge) + '.';
+    merke = kleinAnf(ursache).split(/\s+/).slice(0, 6).join(' ') + ' → ' + kleinAnf(folge).split(/\s+/).slice(0, 6).join(' ');
+  } else if ((m = clean.match(new RegExp('^(.{2,60}?)\\s+(' + FUNKVERB + ')\\b\\s*(.*)$', 'i'))) && /^\p{Lu}/u.test(m[1]) && !/\b(wird|werden|ist|sind)\b/i.test(m[1])) {
+    typ = 'funktion'; term = m[1]; const v = m[2].toLowerCase(), rest = m[3].trim();
+    const wozu = /^(dient|dienen)$/.test(v);
+    frage = wozu ? 'Wozu dient ' + kleinAnf(term) + '?' : 'Was macht ' + kleinAnf(term) + '?';
+    antwort = gross(kleinAnf(term)) + ' ' + m[2] + (rest ? ' ' + rest : '') + '.';
+    einfach = wozu ? gross(kleinAnf(term)) + ' ist dafür da: ' + rest.replace(/^(?:zur|zum|dem|der)\s+/i, '') + '.'
+      : gross(kleinAnf(term)) + ' ' + m[2] + (rest ? ' ' + rest : '') + '. Das ist seine Aufgabe.';
+    merke = gross(gKern(term)) + ': ' + m[2] + (rest ? ' ' + rest.split(/\s+/).slice(0, 6).join(' ') : '');
+  } else if ((m = clean.match(/^(.{3,}?)\s+(?:findet|finden)\s+(in|im|an|am|bei|auf)\s+(.{3,}?)\s+statt$/i))) {
+    typ = 'ort'; term = m[1];
+    frage = 'Wo findet ' + kleinAnf(gKern(m[1])).replace(/^die /, '') + ' statt?'; antwort = gross(m[2]) + ' ' + m[3] + '.';
+    frage = 'Wo findet ' + kleinAnf(m[1]) + ' statt?';
+    einfach = gross(kleinAnf(m[1])) + ' läuft ' + m[2] + ' ' + m[3] + ' ab.';
+    merke = gross(gKern(m[1])) + ' → ' + m[2] + ' ' + m[3];
+  } else if ((m = clean.match(/^(.{3,}?)\s+(?:wird|werden)\s+(.{3,}?)\s+(?:hergestellt|gebildet|erzeugt|gewonnen|produziert)$/i)) ||
+             (m = clean.match(/^(?:Dabei\s+)?(?:wird|werden)\s+(.{3,}?)\s+(?:hergestellt|gebildet|erzeugt|gewonnen|produziert)$/i))) {
+    typ = 'herstellung'; const was = m[2] || m[1]; term = subjektVon(was);
+    const au = was.match(/^aus\s+(.+?)\s+(?:mit Hilfe von|mit|durch|unter)\s+(?:\p{L}+\s+)?(\p{Lu}.*)$/u);
+    if (au) {
+      term = au[2];
+      frage = 'Was entsteht dabei aus ' + au[1] + '?'; antwort = gross(au[2]) + '.';
+      einfach = 'Aus ' + au[1] + ' wird etwas Neues gemacht. Am Ende entstehen: ' + au[2] + '.';
+      merke = au[1] + ' → ' + au[2];
+    } else {
+      frage = 'Was wird dabei hergestellt?'; antwort = gross(kleinAnf(was)) + '.';
+      einfach = 'Am Ende entsteht: ' + kleinAnf(was) + '.';
+      merke = 'Ergebnis: ' + kleinAnf(was).split(/\s+/).slice(0, 8).join(' ');
+    }
+  } else if ((clean.match(/,/g) || []).length >= 2 && /\bund\b|\boder\b/.test(clean)) {
+    typ = 'liste'; term = subjektVon(clean);
+    frage = 'Was gehört alles dazu? (' + ws.slice(0, 4).join(' ') + ' …)'; antwort = clean + '.';
+    einfach = 'Das ist eine Aufzählung. Merke dir alle Punkte der Reihe nach: ' + clean + '.';
+    merke = 'Aufzählung mit ' + ((clean.match(/,/g) || []).length + 1) + ' Punkten: ' + ws.slice(0, 3).join(' ') + ' …';
+  } else if (/\b(?:im Gegensatz zu|dagegen|hingegen|während|mehr als|weniger als|größer als|kleiner als|schneller als|langsamer als)\b/i.test(clean)) {
+    typ = 'vergleich'; term = subjektVon(clean);
+    frage = 'Was ist der Unterschied? (' + ws.slice(0, 4).join(' ') + ' …)'; antwort = mitPunkt(clean);
+    einfach = 'Hier werden zwei Dinge verglichen: ' + clean + '.';
+    merke = 'Vergleich: ' + ws.slice(0, 6).join(' ') + ' …';
+  } else if (/\d/.test(clean)) {
+    typ = 'zahl'; term = subjektVon(clean); const z = (clean.match(/\d[\d.,]*\d|\d/g) || [])[0];
+    frage = 'Welche Zahl oder welches Datum gehört zu: ' + clean.replace(/\d[\d.,]*\d|\d/g, '___') + '?'; antwort = z || '';
+    einfach = 'Bei diesem Satz kommt es auf die Zahl ' + z + ' an: ' + clean + '.';
+    merke = (z || '') + ' – ' + clean.replace(/\d[\d.,]*\d|\d/g, '').split(/\s+/).filter(w => w.length > 3).slice(0, 3).join(' ');
+  } else {
+    term = subjektVon(clean);
+    const k = it.ws.filter(x => !x.first && istNomen(x)).slice(0, 3).map(x => x.w);
+    frage = 'Was sagt der Text zu ' + (term || 'diesem Thema') + '?'; antwort = mitPunkt(clean);
+    einfach = mitPunkt(clean);
+    merke = k.length ? 'Stichworte: ' + k.join(' – ') : clean.split(/\s+/).slice(0, 7).join(' ') + ' …';
+  }
+  let ein = einfach;
+  if (typ === 'info' || typ === 'liste') for (const [rx, rep] of EINFACH) ein = ein.replace(rx, rep);
+  // Zusammenhang: weitere Saetze zum selben Begriff
+  const key = gKern(term).split(/\s+/).map(w => nw(w)).filter(w => w.length >= 5).concat(it.ws.filter(x => istNomen(x) && freq[x.w.toLowerCase()] >= 2).map(x => nw(x.w)))[0];
+  const dazu = [];
+  if (key) {
+    const st = key.slice(0, Math.max(5, key.length - 2));
+    for (const o of items) {
+      if (o === it || o.kopf || o.ws.length < 4) continue;
+      const ot = ohnePunkt(ohnePraefix(o.t));
+      if (nw(ot) === nw(clean) || !nw(ot).includes(st)) continue;
+      dazu.push(mitPunkt(ot)); if (dazu.length >= 2) break;
+    }
+  }
+  const pos = items.indexOf(it), nb = (o) => (o && !o.kopf && o.ws.length >= 4 && o.t.length <= 160) ? mitPunkt(ohnePunkt(ohnePraefix(o.t))) : '';
+  const davor = nb(items[pos - 1]), danach = nb(items[pos + 1]);
+  return { typ, frage, antwort, einfach: ein, merke, glossar: glossarFinde(it.t), dazu, davor, danach };
+}
+
 function analysiere(roh) {
   roh = String(roh || '');
   const units = zerlege(roh);
@@ -980,12 +1364,14 @@ function analysiere(roh) {
     if (!it.kopf && it.ws.length < 3) continue;
     if (n[it.imp] >= cap[it.imp]) continue;
     n[it.imp]++;
-    stichpunkte.push({ text: it.t, wichtigkeit: it.imp });
+    const sp = { text: it.t, wichtigkeit: it.imp };
+    if (!it.kopf && it.imp !== 'niedrig') { try { const e = erklaere(it, items, freq); if (e) sp.erk = e; } catch (_) { /* ohne Erklaerung weiter */ } }
+    stichpunkte.push(sp);
   }
 
   // Definitionen
   const defs = [];
-  for (const it of satz) { const d = definition(it.t); if (d) { it.def = true; defs.push(d); } }
+  for (const it of satz) { const d = definition(ohnePraefix(it.t)); if (d) { it.def = true; defs.push(d); } }
 
   // Lückentexte
   const pools = { zahlen: [], nomen: [] };
@@ -1010,11 +1396,19 @@ function analysiere(roh) {
     }
     fragen.push({ typ: 'luecke', frage: g.gapT, antwort: g.ans, zahl: g.zahl });
   });
+  const hatFrage = new Set(fragen.map(f => f.frage));
+  let extra = 0;
+  for (const s of stichpunkte) {
+    const e = s.erk; if (!e || extra >= 6 || e.typ === 'info' || e.typ === 'liste' || e.typ === 'def' || e.typ === 'vergleich' || e.typ === 'zahl') continue;
+    if (hatFrage.has(e.frage)) continue; hatFrage.add(e.frage);
+    fragen.push({ typ: 'def', frage: e.frage, antwort: e.antwort }); extra++;
+  }
   fragen = mischen(fragen).slice(0, 16);
 
   // Karteikarten
   const karten = [];
   for (const d of defs.slice(0, 10)) karten.push({ vorne: (d.sind ? 'Was sind ' : 'Was ist ') + d.term + '?', hinten: d.satz, fach: 1 });
+  for (const s of stichpunkte) { const e = s.erk; if (e && karten.length < 16 && ['warum', 'folge', 'funktion', 'ort', 'herstellung'].includes(e.typ)) karten.push({ vorne: e.frage, hinten: e.antwort + '\nMerke dir: ' + e.merke, fach: 1 }); }
   for (const g of lk) { if (karten.length >= 22) break; karten.push({ vorne: g.gapT, hinten: g.ans + '\n' + g.t, fach: 1 }); }
 
   // Schluesselbegriffe (fuer die Markierung im Foto): wiederkehrende Nomen in wichtigen Saetzen, Definitionsbegriffe, Luecken-Antworten
@@ -1070,9 +1464,9 @@ function viewStart() {
   const dis = S.busy;
   main.append(mk('p', { class: 'muted' }, 'Mach ein Foto von deinem Arbeitsblatt oder Heft. Die App liest den Text und erstellt Stichpunkte, Quizfragen und Karteikarten. Alles läuft auf deinem Handy, kostenlos und ohne Anmeldung.'));
   main.append(mk('div', { class: 'card tipps' }, mk('b', null, 'Tipps für ein gutes Foto'), mk('ul', null,
-    mk('li', null, 'Das ganze Blatt aufnehmen. Danach richtet die App es wie ein Scanner gerade aus.'), mk('li', null, 'Gutes, gleichmäßiges Licht, kein Schatten auf dem Blatt.'),
+    mk('li', null, 'Kamera über das ganze Blatt halten. Die App erkennt die Kanten, löst von selbst aus und richtet das Blatt wie ein Scanner gerade aus.'), mk('li', null, 'Gutes, gleichmäßiges Licht, kein Schatten auf dem Blatt.'),
     mk('li', null, 'Das Blatt soll das Bild füllen; scharf und nicht verwackelt.'))));
-  main.append(mk('button', { class: 'btn big', disabled: dis, onclick: () => $('#cam').click() }, 'Foto aufnehmen'));
+  main.append(mk('button', { class: 'btn big', disabled: dis, onclick: () => { kamZurueck = false; kameraStart(); } }, 'Blatt scannen'));
   main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => $('#gal').click() }, 'Aus Galerie wählen'));
   main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => { S.view = 'text'; S.text = ''; S.status = ''; S.fromFoto = false; S.hinweis = ''; render(); } }, 'Text einfügen'));
   if (bilder.length) {
@@ -1287,8 +1681,8 @@ function berechneMarken(seiten, r) {
       const n = nw(String(e.first).replace(/^\[\?\]\s*/, ''));
       if (n.length < 5) continue;
       const it = items.find(i => i.n.includes(n)); if (!it) continue;
-      marks.push({ art: 'satz', imp: it.s.wichtigkeit, x0: e.x0, y0: e.y0, x1: e.x1, y1: e.y1, info: it.s.text });
-      for (const w of (e.wb || [])) if (w.n.length >= 3 && bg.has(w.n)) marks.push({ art: 'begriff', imp: it.s.wichtigkeit, x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, info: it.s.text, wort: w.t.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '') });
+      marks.push({ art: 'satz', imp: it.s.wichtigkeit, x0: e.x0, y0: e.y0, x1: e.x1, y1: e.y1, info: it.s.text, sp: it.s });
+      for (const w of (e.wb || [])) if (w.n.length >= 3 && bg.has(w.n)) marks.push({ art: 'begriff', imp: it.s.wichtigkeit, x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, info: it.s.text, sp: it.s, wort: w.t.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '') });
     }
     return marks;
   });
@@ -1319,7 +1713,9 @@ function tabFoto() {
     info.style.display = F.info ? '' : 'none'; info.textContent = '';
     if (F.info) {
       const m = F.info.m;
-      info.append(mk('b', null, m.art === 'begriff' ? 'Wichtiger Begriff: ' + m.wort : (m.imp === 'hoch' ? 'Sehr wichtig' : 'Wichtig')), mk('div', null, m.info));
+      const kopf = m.art === 'begriff' ? 'Wichtiger Begriff: ' + m.wort : (m.imp === 'hoch' ? 'Sehr wichtig' : 'Wichtig');
+      if (m.sp && m.sp.erk) info.append(erkKarte(m.sp, kopf));
+      else info.append(mk('b', null, kopf), mk('div', null, ohnePraefix(m.info) || m.info));
     }
   };
   cv.onclick = (e) => {
@@ -1335,12 +1731,25 @@ function tabFoto() {
   zeichne(); zeigeInfo();
 }
 
+function erkKarte(s, kopf) {
+  const e = s.erk;
+  if (!e) return mk('div', null, ohnePraefix(s.text) || s.text);
+  const z = mk('div', { class: 'erk' });
+  if (kopf) z.append(mk('b', null, kopf));
+  z.append(mk('div', { class: 'erk-f' }, e.frage), mk('div', { class: 'erk-a' }, e.antwort));
+  if (e.einfach && e.einfach !== e.antwort) z.append(mk('div', { class: 'erk-z' }, mk('b', null, 'In einfachen Worten: '), e.einfach));
+  for (const g of e.glossar || []) z.append(mk('div', { class: 'erk-g' }, mk('b', null, 'Erklärung aus dem Glossar (' + g.begriff + '): '), g.text));
+  if (e.dazu && e.dazu.length) z.append(mk('div', { class: 'erk-z' }, mk('b', null, 'Dazu steht auch im Text: '), e.dazu.join(' ')));
+  if (e.davor || e.danach) z.append(mk('div', { class: 'erk-k' }, e.davor ? mk('div', null, mk('b', null, 'Davor: '), e.davor) : null, e.danach ? mk('div', null, mk('b', null, 'Danach: '), e.danach) : null));
+  z.append(mk('div', { class: 'erk-m' }, mk('b', null, 'Merke dir: '), e.merke));
+  return z;
+}
 function tabStich(b) {
   const N = { hoch: 'Sehr wichtig', mittel: 'Wichtig', niedrig: 'Gut zu wissen' };
   if (!b.stichpunkte.length) main.append(mk('div', { class: 'card' }, 'Keine Stichpunkte vorhanden.'));
   for (const w of ['hoch', 'mittel', 'niedrig']) {
     const l = b.stichpunkte.filter(s => s.wichtigkeit === w);
-    if (l.length) main.append(mk('h3', { class: 'gh ' + w }, N[w]), ...l.map(s => mk('div', { class: 'sp ' + w }, s.text)));
+    if (l.length) main.append(mk('h3', { class: 'gh ' + w }, N[w]), ...l.map(s => mk('div', { class: 'sp ' + w }, w === 'niedrig' || !s.erk ? (ohnePraefix(s.text) || s.text) : erkKarte(s))));
   }
 }
 
@@ -1433,6 +1842,7 @@ function tabKarten(b) {
 
 /* ---------- Start ---------- */
 function dateien(e) {
+  kamZurueck = false;
   const fs = [...e.target.files].filter(f => !f.type || f.type.startsWith('image/')); e.target.value = '';
   S.status = '';
   if (!fs.length) { render(); return; }
