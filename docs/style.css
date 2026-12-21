@@ -67,3 +67,5 @@ nav button[aria-current=true]{color:var(--pri);background:var(--prisoft)}
 
 .foto{width:100%;height:auto;border-radius:10px;display:block;background:#000;touch-action:pan-y;margin:8px 0}
 .foto.mark{touch-action:none;cursor:crosshair;outline:3px solid var(--pri)}
+.filt{grid-template-columns:1fr;margin:6px 0 10px}
+.filt button{margin-top:0}

@@ -109,27 +109,25 @@ function verbessere(c, bin) {
   g.putImageData(d, 0, 0);
   return c;
 }
-// item = { file, rot, crop: {x,y,w,h} relativ zum gedrehten Bild oder null }
+// item = { file, rot, quad: 4 Ecken relativ zum gedrehten Bild oder null, filter: 'scan' | 'sw' | 'orig' }
 async function bildVorbereiten(item) {
   const bmp = await ladeBitmap(item.file);
   const full = gedrehtCanvas(bmp, item.rot || 0, 4000, false);
-  let src = full;
-  const cr = item.crop;
-  if (cr && (cr.w < 0.995 || cr.h < 0.995)) {
-    const sx = Math.round(cr.x * full.width), sy = Math.round(cr.y * full.height);
-    const sw = Math.max(8, Math.round(cr.w * full.width)), sh = Math.max(8, Math.round(cr.h * full.height));
-    src = document.createElement('canvas'); src.width = sw; src.height = sh;
-    src.getContext('2d').drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
-  }
-  // Zielgroesse: lange Seite ca. 2800 px (Text gross genug), hoechstens 2x hochskalieren
-  const long = Math.max(src.width, src.height);
-  const f = Math.min(2, Math.max(0.1, 2800 / long));
-  const out = document.createElement('canvas');
-  out.width = Math.max(1, Math.round(src.width * f)); out.height = Math.max(1, Math.round(src.height * f));
-  const og = out.getContext('2d', { willReadFrequently: true });
-  og.imageSmoothingQuality = 'high'; og.drawImage(src, 0, 0, out.width, out.height);
   if (bmp.close) bmp.close();
-  return out;
+  let out;
+  if (item.quad && item.quad.length === 4) {
+    // Blatt perspektivisch entzerren (lange Seite ca. 2800 px, hoechstens 2x hochskalieren)
+    const [W, H] = zielGroesse(item.quad, full.width, full.height, 2800, 2);
+    out = entzerre(full, item.quad, W, H);
+  } else {
+    const long = Math.max(full.width, full.height);
+    const f = Math.min(2, Math.max(0.1, 2800 / long));
+    out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(full.width * f)); out.height = Math.max(1, Math.round(full.height * f));
+    const og = out.getContext('2d', { willReadFrequently: true });
+    og.imageSmoothingQuality = 'high'; og.drawImage(full, 0, 0, out.width, out.height);
+  }
+  return filterAnwenden(out, item.filter || 'scan');
 }
 
 /* ---------- Texterkennung ---------- */
@@ -150,8 +148,9 @@ function setP(p, label) {
   if (progBar) progBar.style.width = Math.round(p * 100) + '%';
   if (progTxt) progTxt.textContent = label;
 }
+let quiet = false;
 function logger(m) {
-  if (!m) return;
+  if (!m || quiet) return;
   if (m.status === 'recognizing text') { const p = (curIdx + curOff + (m.progress || 0) * curSpan) / curN; setP(p, 'Text wird erkannt … ' + Math.round(p * 100) + ' %'); }
   else if (/load|initiali/i.test(m.status || '')) setP(S.prog, 'Sprachdaten werden geladen …');
 }
@@ -248,6 +247,12 @@ function zeileSicher(ln) {
   return !!ws.length && zeileGut(ws.filter(w => w.ok !== null));
 }
 const UNSICHER = '[?] ';
+// Schlecht lesbares Wort: niedrige Konfidenz, oder unplausibel bei maessiger Konfidenz
+function wortSchlecht(w) {
+  if (w.ok === null || w.ok === undefined) return false;
+  const l = w.text.replace(/[^\p{L}\d]/gu, '').length;
+  return l >= 2 && (w.conf < 55 || (w.ok === false && w.conf < 75));
+}
 // Nichts wegwerfen: jede erkannte Zeile kommt in den Text, unsichere sind mit "[?]" markiert
 function seiteZuText(paras) {
   const absaetze = [], ps = [];
@@ -257,7 +262,7 @@ function seiteZuText(paras) {
       const sicher = zeileSicher(ln), s = (sicher ? '' : UNSICHER) + ln.ws.map(w => w.text).join(' ');
       out.push(s);
       if (ln.bbox) ps.push({ x0: ln.bbox.x0, y0: ln.bbox.y0, x1: ln.bbox.x1, y1: ln.bbox.y1, sicher, first: s, last: s,
-        wb: ln.ws.filter(w => w.bbox).map(w => ({ n: nw(w.text), t: w.text, x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 })) });
+        wb: ln.ws.filter(w => w.bbox).map(w => ({ n: nw(w.text), t: w.text, x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1, conf: w.conf, bad: wortSchlecht(w) })) });
     }
     if (out.length) absaetze.push(out.join('\n'));
   }
@@ -335,14 +340,15 @@ function kopieCanvas(c) {
   k.getContext('2d', { willReadFrequently: true }).drawImage(c, 0, 0); return k;
 }
 async function erkenneSeite(w, cv) {
-  curOff = 0; curSpan = 0.6;
+  curOff = 0; curSpan = 0.42;
+  // Scan-Filter wurde schon beim Vorbereiten angewendet; sonst hier Schatten ausgleichen
   let gr = cv;
-  try { gr = verbessere(kopieCanvas(cv), false); } catch (e) { /* Original */ }
+  if (!cv._f || cv._f === 'orig') { try { gr = verbessere(kopieCanvas(cv), false); } catch (e) { /* Original */ } }
   let paras = leseZeilen((await w.recognize(gr, {}, { blocks: true, text: true })).data || {});
   let b = bewerteSeite(paras);
   const conf = b.conf;
-  if (b.conf < 85) {
-    curOff = 0.6; curSpan = 0.4;
+  if (b.conf < 85 && cv._f !== 'sw') {
+    curOff = 0.42; curSpan = 0.28;
     try {
       const bn = verbessere(kopieCanvas(cv), true);
       const p2 = leseZeilen((await w.recognize(bn, {}, { blocks: true, text: true })).data || {});
@@ -361,10 +367,12 @@ async function texterkennung() {
     const w = await holeWorker();
     curN = bilder.length;
     const teile = [], seiten = [];
+    let verbessert = 0;
     for (curIdx = 0; curIdx < curN; curIdx++) {
       setP(curIdx / curN, 'Seite ' + (curIdx + 1) + ' von ' + curN + ' wird vorbereitet …');
       const cv = await bildVorbereiten(bilder[curIdx]);
       const r = await erkenneSeite(w, cv);
+      verbessert += await bessereSchwache(cv, r.paras, (curIdx + 0.7) / curN, (curIdx + 1) / curN);
       const st = seiteZuText(r.paras);
       if (st.text) teile.push(st.text);
       seiten.push({ cv, ps: st.ps });
@@ -373,20 +381,41 @@ async function texterkennung() {
     const nU = t.split('\n').filter(l => l.startsWith('[?]')).length;
     const hin = [];
     if (t.replace(/\s/g, '').length < 20) hin.push('Es wurde kaum Text erkannt. Markiere unten die Textstellen auf dem Foto, dann werden sie gezielt gelesen.');
+    if (verbessert) hin.push(verbessert + (verbessert === 1 ? ' schlecht lesbare Stelle wurde' : ' schlecht lesbare Stellen wurden') + ' automatisch nachgebessert.');
     if (nU) hin.push(nU + (nU === 1 ? ' Zeile ist' : ' Zeilen sind') + ' mit [?] markiert, weil unsicher gelesen. Prüfe sie, korrigiere sie oder lösche das [?].');
     S.hinweis = hin.join(' ');
     S.text = t; S.seiten = seiten; S.sel = null; S.selSeite = 0; S.markieren = false;
     bilder = []; S.view = 'text'; S.status = ''; S.fromFoto = true;
   } catch (e) { S.hinweis = ""; S.status = (e && e.message) || 'Texterkennung fehlgeschlagen.'; S.statusArt = 'err'; }
-  S.busy = false; render();
+  quiet = false; S.busy = false; render();
 }
 
-/* ---------- Fehlendes ueber das Foto ergaenzen ---------- */
-// Ausschnitt (Bruchteile 0..1 der Seite) gezielt erkennen; Rueckgabe: Zeilen
-async function erkenneAusschnitt(cv, r) {
-  const sx = Math.max(0, Math.floor(r.x0 * cv.width)), sy = Math.max(0, Math.floor(r.y0 * cv.height));
-  const sw = Math.max(8, Math.min(cv.width - sx, Math.ceil((r.x1 - r.x0) * cv.width)));
-  const sh = Math.max(8, Math.min(cv.height - sy, Math.ceil((r.y1 - r.y0) * cv.height)));
+/* ---------- Schlecht lesbare Schrift nachbessern ---------- */
+function schaerfe(c) {
+  const W = c.width, H = c.height, g = c.getContext('2d', { willReadFrequently: true }), d = g.getImageData(0, 0, W, H), p = d.data, o = new Uint8ClampedArray(p);
+  for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+    const i = (y * W + x) * 4, v = 5 * o[i] - o[i - 4] - o[i + 4] - o[i - W * 4] - o[i + W * 4];
+    p[i] = p[i + 1] = p[i + 2] = v;
+  }
+  g.putImageData(d, 0, 0); return c;
+}
+// Vorverarbeitung eines Ausschnitts: gray = Schattenausgleich, bin = Schwarz-Weiss, scharf = schaerfen, inv = invertiert (helle Schrift auf dunklem Grund)
+function bildModus(c, modus) {
+  if (modus === 'bin') return verbessere(c, true);
+  if (modus === 'scharf') return schaerfe(verbessere(c, false));
+  if (modus === 'inv') {
+    const g = c.getContext('2d', { willReadFrequently: true }), d = g.getImageData(0, 0, c.width, c.height), p = d.data;
+    for (let i = 0; i < p.length; i += 4) { p[i] = 255 - p[i]; p[i + 1] = 255 - p[i + 1]; p[i + 2] = 255 - p[i + 2]; }
+    g.putImageData(d, 0, 0); return verbessere(c, false);
+  }
+  return verbessere(c, false);
+}
+// Rechteck R (Pixel der Seite) hochskaliert (bis 3x) mit mehreren Vorverarbeitungen / Seitenmodi lesen, bestes Ergebnis nehmen.
+// vars = [[Modus, PSM], ...]; Abbruch, sobald die Konfidenz >= stopConf. Rueckgabe { paras (Seitenkoordinaten), bw }
+async function leseBereich(cv, R, vars, stopConf) {
+  const sx = Math.max(0, Math.floor(R.x0)), sy = Math.max(0, Math.floor(R.y0));
+  const sw = Math.max(8, Math.min(cv.width - sx, Math.ceil(R.x1 - R.x0)));
+  const sh = Math.max(8, Math.min(cv.height - sy, Math.ceil(R.y1 - R.y0)));
   const f = Math.max(1, Math.min(3, 1800 / Math.max(sw, sh), 120 / sh));
   const pad = 30, c = document.createElement('canvas');
   c.width = Math.round(sw * f) + 2 * pad; c.height = Math.round(sh * f) + 2 * pad;
@@ -394,24 +423,60 @@ async function erkenneAusschnitt(cv, r) {
   g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
   g.imageSmoothingQuality = 'high'; g.drawImage(cv, sx, sy, sw, sh, pad, pad, Math.round(sw * f), Math.round(sh * f));
   const w = await holeWorker();
-  curIdx = 0; curN = 1; curOff = 0; curSpan = 1;
-  const lauf = async (bild, psm) => {
-    await w.setParameters({ tessedit_pageseg_mode: psm });
-    return leseZeilen((await w.recognize(bild, {}, { blocks: true, text: true })).data || {});
-  };
-  let best = null, bs = -1;
+  let best = null, bw = null;
   try {
-    const vars = [[false, '6'], [true, '6'], [false, '11']];
     for (let i = 0; i < vars.length; i++) {
       curOff = i / vars.length; curSpan = 1 / vars.length;
-      const p = await lauf(verbessere(kopieCanvas(c), vars[i][0]), vars[i][1]);
-      const bw = bewerteSeite(p);
-      if (bw.score > bs) { bs = bw.score; best = p; }
-      if (i === 0 && bw.conf >= 80) break;
+      await w.setParameters({ tessedit_pageseg_mode: vars[i][1] });
+      const p = leseZeilen((await w.recognize(bildModus(kopieCanvas(c), vars[i][0]), {}, { blocks: true, text: true })).data || {});
+      const b = bewerteSeite(p);
+      if (!bw || b.score > bw.score) { bw = b; best = p; }
+      if (b.conf >= stopConf && b.score > 0) break;
     }
   } finally { try { await w.setParameters({ tessedit_pageseg_mode: '3' }); } catch (e) { /* egal */ } }
+  const mb = (b) => b && { x0: (b.x0 - pad) / f + sx, y0: (b.y0 - pad) / f + sy, x1: (b.x1 - pad) / f + sx, y1: (b.y1 - pad) / f + sy };
+  for (const lines of (best || [])) for (const ln of lines) { ln.bbox = mb(ln.bbox); for (const x of ln.ws) x.bbox = mb(x.bbox); }
+  return { paras: best || [], bw: bw || { conf: 0, score: 0 } };
+}
+// Unsichere Zeilen der Seite automatisch erneut lesen (hochskaliert, geschaerft, andere Schwellen/Modi) und bei besserer Konfidenz ersetzen
+async function bessereSchwache(cv, paras, p0, p1) {
+  const kand = [];
+  for (const lines of paras) for (const ln of lines) {
+    if (ln.bbox && (ln.ws.some(wortSchlecht) || !zeileSicher(ln))) kand.push(ln);
+  }
+  kand.sort((a, b) => a.mean - b.mean);
+  const use = kand.slice(0, 12), t0 = Date.now();
+  let n = 0;
+  quiet = true;
+  try {
+    for (let k = 0; k < use.length; k++) {
+      if (Date.now() - t0 > 45000) break;
+      const ln = use[k], b = ln.bbox, h = Math.max(8, b.y1 - b.y0);
+      setP(p0 + (p1 - p0) * k / use.length, 'Schlecht lesbare Stellen werden nachgebessert (' + (k + 1) + ' von ' + use.length + ') …');
+      const R = { x0: b.x0 - Math.max(10, h * 0.5), y0: b.y0 - Math.max(4, h * 0.2), x1: b.x1 + Math.max(10, h * 0.5), y1: b.y1 + Math.max(4, h * 0.2) };
+      let res;
+      try { res = await leseBereich(cv, R, [['gray', '7'], ['scharf', '7'], ['bin', '7'], ['gray', '6'], ['inv', '7']], 88); }
+      catch (e) { continue; }
+      const ws = res.paras.flat().flatMap(l => l.ws);
+      if (!ws.length) continue;
+      const alt = ln.ws.map(x => x.text).join('').replace(/[^\p{L}\d]/gu, '').length, neu = ws.map(x => x.text).join('').replace(/[^\p{L}\d]/gu, '').length;
+      const pn = ws.filter(x => x.ok !== null), pl = pn.length ? pn.filter(x => x.ok).length / pn.length : 0;
+      if (res.bw.conf > ln.mean + 4 && pl >= ln.plaus - 0.1 && neu >= alt * 0.6 && neu <= alt * 1.6) {
+        ln.ws = ws; ln.mean = res.bw.conf; ln.plaus = pl; n++;
+      }
+    }
+  } finally { quiet = false; }
+  return n;
+}
+
+/* ---------- Fehlendes ueber das Foto ergaenzen ---------- */
+// Ausschnitt (Bruchteile 0..1 der Seite) gezielt erkennen; Rueckgabe: Zeilen
+async function erkenneAusschnitt(cv, r) {
+  curIdx = 0; curN = 1;
+  const R = { x0: r.x0 * cv.width, y0: r.y0 * cv.height, x1: r.x1 * cv.width, y1: r.y1 * cv.height };
+  const res = await leseBereich(cv, R, [['gray', '6'], ['bin', '6'], ['scharf', '6'], ['gray', '11'], ['inv', '6']], 85);
   const out = [];
-  for (const lines of (best || [])) for (const ln of lines) {
+  for (const lines of res.paras) for (const ln of lines) {
     out.push((ln.mean < 40 || ln.plaus < 0.5 ? UNSICHER : '') + ln.ws.map(x => x.text).join(' '));
   }
   return out;
@@ -446,82 +511,183 @@ function fuegeEin(neu, si, rect) {
   return ersetzt.length;
 }
 
-/* ---------- Zuschneiden ---------- */
-let cropItem = null, cropBmp = null, cropRect = null, cropCv = null, cropDrag = null;
+/* ---------- Scannen: Ecken erkennen, entzerren, Filter ---------- */
+const VOLL = () => [[0.03, 0.03], [0.97, 0.03], [0.97, 0.97], [0.03, 0.97]];
+const flaeche = (q) => { let s = 0; for (let i = 0; i < 4; i++) { const a = q[i], b = q[(i + 1) % 4]; s += a[0] * b[1] - b[0] * a[1]; } return Math.abs(s) / 2; };
+// Dokument-Ecken automatisch finden: helle Flaeche (Papier) gegen dunkleren Hintergrund; Ergebnis relativ 0..1 (OL, OR, UR, UL) oder null
+function findeEcken(base) {
+  try {
+    const sc = Math.min(1, 320 / Math.max(base.width, base.height));
+    const w = Math.max(8, Math.round(base.width * sc)), h = Math.max(8, Math.round(base.height * sc)), n = w * h;
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(base, 0, 0, w, h);
+    const p = g.getImageData(0, 0, w, h).data, gray = new Float32Array(n);
+    for (let i = 0, j = 0; j < n; i += 4, j++) gray[j] = p[i] * 0.299 + p[i + 1] * 0.587 + p[i + 2] * 0.114;
+    const bl = lokalMittel(gray, w, h, 3), hist = new Array(256).fill(0);
+    for (let j = 0; j < n; j++) hist[Math.min(255, Math.max(0, Math.round(bl[j])))]++;
+    let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
+    let wB = 0, sB = 0, best = -1, thr = 128;
+    for (let t = 0; t < 256; t++) {
+      wB += hist[t]; if (!wB) continue;
+      const wF = n - wB; if (!wF) break;
+      sB += t * hist[t];
+      const d = sB / wB - (sum - sB) / wF, v = wB * wF * d * d;
+      if (v > best) { best = v; thr = t; }
+    }
+    const mask = new Uint8Array(n);
+    for (let j = 0; j < n; j++) mask[j] = bl[j] > thr ? 1 : 0;
+    const stack = new Int32Array(n);
+    let top = null, topN = 0;
+    for (let s0 = 0; s0 < n; s0++) {
+      if (mask[s0] !== 1) continue;
+      let sp = 0, cnt = 0; stack[sp++] = s0; mask[s0] = 2;
+      let tl = [0, 1e9], tr = [0, -1e9], br = [0, -1e9], bll = [0, 1e9]; // [Index, Wert]
+      let pt = { tl: null, tr: null, br: null, bl: null };
+      while (sp) {
+        const j = stack[--sp], x = j % w, y = (j - x) / w; cnt++;
+        const a = x + y, d = x - y;
+        if (a < tl[1]) { tl = [j, a]; pt.tl = [x, y]; }
+        if (a > br[1]) { br = [j, a]; pt.br = [x, y]; }
+        if (d > tr[1]) { tr = [j, d]; pt.tr = [x, y]; }
+        if (d < bll[1]) { bll = [j, d]; pt.bl = [x, y]; }
+        if (x > 0 && mask[j - 1] === 1) { mask[j - 1] = 2; stack[sp++] = j - 1; }
+        if (x < w - 1 && mask[j + 1] === 1) { mask[j + 1] = 2; stack[sp++] = j + 1; }
+        if (y > 0 && mask[j - w] === 1) { mask[j - w] = 2; stack[sp++] = j - w; }
+        if (y < h - 1 && mask[j + w] === 1) { mask[j + w] = 2; stack[sp++] = j + w; }
+      }
+      if (cnt > topN) { topN = cnt; top = pt; }
+    }
+    if (!top || topN > n * 0.97 || topN < n * 0.12) return null;
+    const q = [top.tl, top.tr, top.br, top.bl].map(([x, y]) => [Math.min(1, Math.max(0, (x + 0.5) / w)), Math.min(1, Math.max(0, (y + 0.5) / h))]);
+    if (flaeche(q) < 0.15) return null;
+    return q;
+  } catch (e) { return null; }
+}
+// Perspektivische Entzerrung: Viereck q (relativ) im Quellbild -> Rechteck W x H (bilinear)
+function entzerre(src, q, W, H) {
+  const sw = src.width, sh = src.height, sd = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh).data;
+  const P = q.map(([x, y]) => [x * sw, y * sh]);
+  const [x0, y0] = P[0], [x1, y1] = P[1], [x2, y2] = P[2], [x3, y3] = P[3];
+  const dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3, dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+  const det = dx1 * dy2 - dy1 * dx2;
+  let gg = 0, hh = 0;
+  if ((Math.abs(dx3) > 1e-9 || Math.abs(dy3) > 1e-9) && Math.abs(det) > 1e-9) { gg = (dx3 * dy2 - dy3 * dx2) / det; hh = (dx1 * dy3 - dy1 * dx3) / det; }
+  const a = x1 - x0 + gg * x1, b = x3 - x0 + hh * x3, c = x0, d = y1 - y0 + gg * y1, e = y3 - y0 + hh * y3, f = y0;
+  const out = document.createElement('canvas'); out.width = W; out.height = H;
+  const og = out.getContext('2d', { willReadFrequently: true }), od = og.createImageData(W, H), o = od.data;
+  const mx = sw - 1.001, my = sh - 1.001;
+  let k = 0;
+  for (let y = 0; y < H; y++) {
+    const v = (y + 0.5) / H;
+    for (let x = 0; x < W; x++, k += 4) {
+      const u = (x + 0.5) / W, den = gg * u + hh * v + 1;
+      let X = (a * u + b * v + c) / den, Y = (d * u + e * v + f) / den;
+      X = X < 0 ? 0 : X > mx ? mx : X; Y = Y < 0 ? 0 : Y > my ? my : Y;
+      const ix = X | 0, iy = Y | 0, fx = X - ix, fy = Y - iy, i0 = (iy * sw + ix) * 4, i1 = i0 + 4, i2 = i0 + sw * 4, i3 = i2 + 4;
+      const w0 = (1 - fx) * (1 - fy), w1 = fx * (1 - fy), w2 = (1 - fx) * fy, w3 = fx * fy;
+      o[k] = sd[i0] * w0 + sd[i1] * w1 + sd[i2] * w2 + sd[i3] * w3;
+      o[k + 1] = sd[i0 + 1] * w0 + sd[i1 + 1] * w1 + sd[i2 + 1] * w2 + sd[i3 + 1] * w3;
+      o[k + 2] = sd[i0 + 2] * w0 + sd[i1 + 2] * w1 + sd[i2 + 2] * w2 + sd[i3 + 2] * w3;
+      o[k + 3] = 255;
+    }
+  }
+  og.putImageData(od, 0, 0);
+  return out;
+}
+// Zielgroesse des entzerrten Blatts aus den Kantenlaengen (Pixel)
+function zielGroesse(q, w, h, maxLang, maxUp) {
+  const P = q.map(([x, y]) => [x * w, y * h]), dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const W = (dist(P[0], P[1]) + dist(P[3], P[2])) / 2, H = (dist(P[0], P[3]) + dist(P[1], P[2])) / 2;
+  const f = Math.min(maxUp, Math.max(0.1, maxLang / Math.max(W, H, 1)));
+  return [Math.max(8, Math.round(W * f)), Math.max(8, Math.round(H * f))];
+}
+// Scan-Filter: 'scan' = Graustufen + Schattenausgleich + Kontrast, 'sw' = zusaetzlich Schwarz-Weiss, 'orig' = unveraendert
+function filterAnwenden(c, art) {
+  c._f = 'orig';
+  try {
+    if (art === 'sw') { verbessere(c, true); c._f = 'sw'; }
+    else if (art !== 'orig') { verbessere(c, false); c._f = 'scan'; }
+  } catch (e) { c._f = 'orig'; }
+  return c;
+}
+
+/* ---------- Scan-Ansicht (Ecken verschieben) ---------- */
+let cropItem = null, cropBmp = null, cropCv = null, cropDrag = null, cropVor = false;
 async function cropStart(item) {
-  cropItem = item; cropBmp = null;
+  cropItem = item; cropBmp = null; cropVor = false;
+  if (!item.filter) item.filter = 'scan';
   try { cropBmp = await ladeBitmap(item.file); }
   catch (e) { cropItem = null; S.status = 'Bild konnte nicht gelesen werden.'; S.statusArt = 'err'; S.view = 'start'; render(); return; }
-  cropRect = item.crop ? Object.assign({}, item.crop) : { x: 0, y: 0, w: 1, h: 1 };
+  if (!item.quad) item.quad = findeEcken(gedrehtCanvas(cropBmp, item.rot || 0, 900, false)) || VOLL();
   S.view = 'crop'; render();
 }
 function cropZeichne() {
   if (!cropCv || !cropBmp) return;
-  const cv = cropCv, g = cv.getContext('2d');
-  const base = cv._base; g.clearRect(0, 0, cv.width, cv.height); g.drawImage(base, 0, 0);
-  const r = cropRect, x = r.x * cv.width, y = r.y * cv.height, w = r.w * cv.width, h = r.h * cv.height;
-  g.fillStyle = 'rgba(0,0,0,.55)';
-  g.fillRect(0, 0, cv.width, y); g.fillRect(0, y + h, cv.width, cv.height - y - h);
-  g.fillRect(0, y, x, h); g.fillRect(x + w, y, cv.width - x - w, h);
-  g.strokeStyle = '#fff'; g.lineWidth = 2; g.strokeRect(x, y, w, h);
-  g.fillStyle = '#1d4ed8'; g.strokeStyle = '#fff';
-  for (const [hx, hy] of [[x, y], [x + w, y], [x, y + h], [x + w, y + h], [x + w / 2, y], [x + w / 2, y + h], [x, y + h / 2], [x + w, y + h / 2]]) {
-    g.beginPath(); g.arc(hx, hy, 11, 0, 7); g.fill(); g.lineWidth = 2; g.stroke();
-  }
+  const cv = cropCv, g = cv.getContext('2d'), q = cropItem.quad, W = cv.width, H = cv.height;
+  g.clearRect(0, 0, W, H); g.drawImage(cv._base, 0, 0);
+  g.beginPath(); g.rect(0, 0, W, H);
+  g.moveTo(q[0][0] * W, q[0][1] * H); for (let i = 1; i < 4; i++) g.lineTo(q[i][0] * W, q[i][1] * H); g.closePath();
+  g.fillStyle = 'rgba(0,0,0,.5)'; g.fill('evenodd');
+  g.beginPath(); g.moveTo(q[0][0] * W, q[0][1] * H); for (let i = 1; i < 4; i++) g.lineTo(q[i][0] * W, q[i][1] * H); g.closePath();
+  g.strokeStyle = '#fff'; g.lineWidth = 3; g.stroke();
+  g.fillStyle = '#1d4ed8';
+  for (const [x, y] of q) { g.beginPath(); g.arc(x * W, y * H, 20, 0, 7); g.fill(); g.lineWidth = 3; g.stroke(); }
 }
 function cropBaue() {
   const cv = mk('canvas', { class: 'crop' }), base = gedrehtCanvas(cropBmp, cropItem.rot || 0, 900, false);
   cv.width = base.width; cv.height = base.height; cv._base = base; cropCv = cv;
-  const pos = (e) => { const b = cv.getBoundingClientRect(); return { x: (e.clientX - b.left) / b.width, y: (e.clientY - b.top) / b.height, s: b.width / cv.width }; };
-  const MIN = 0.08;
+  const pos = (e) => { const b = cv.getBoundingClientRect(); return { x: (e.clientX - b.left) / b.width, y: (e.clientY - b.top) / b.height, w: b.width, h: b.height }; };
   cv.onpointerdown = (e) => {
-    const p = pos(e), r = cropRect, tol = 26 / (cv.width * p.s) ; const tolY = 26 / (cv.height * p.s);
-    const nah = (a, b, t) => Math.abs(a - b) <= t;
-    const L = nah(p.x, r.x, tol), R = nah(p.x, r.x + r.w, tol), T = nah(p.y, r.y, tolY), B = nah(p.y, r.y + r.h, tolY);
-    const inX = p.x > r.x - tol && p.x < r.x + r.w + tol, inY = p.y > r.y - tolY && p.y < r.y + r.h + tolY;
-    let mode = null;
-    if ((L || R) && (T || B)) mode = (L ? 'l' : 'r') + (T ? 't' : 'b');
-    else if ((L || R) && inY) mode = L ? 'l' : 'r';
-    else if ((T || B) && inX) mode = T ? 't' : 'b';
-    else if (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h) mode = 'm';
-    if (!mode) return;
-    cropDrag = { mode, p, r: Object.assign({}, r) }; cv.setPointerCapture(e.pointerId); e.preventDefault();
+    const p = pos(e); let bi = -1, bd = 56;
+    cropItem.quad.forEach(([x, y], i) => { const d = Math.hypot((x - p.x) * p.w, (y - p.y) * p.h); if (d < bd) { bd = d; bi = i; } });
+    if (bi < 0) return;
+    cropDrag = bi; cv.setPointerCapture(e.pointerId); e.preventDefault();
   };
   cv.onpointermove = (e) => {
-    if (!cropDrag) return;
-    const p = pos(e), o = cropDrag.r, m = cropDrag.mode, dx = p.x - cropDrag.p.x, dy = p.y - cropDrag.p.y;
-    let x0 = o.x, y0 = o.y, x1 = o.x + o.w, y1 = o.y + o.h;
-    const cl = (v) => Math.min(1, Math.max(0, v));
-    if (m === 'm') {
-      const nx = Math.min(1 - o.w, Math.max(0, o.x + dx)), ny = Math.min(1 - o.h, Math.max(0, o.y + dy));
-      x0 = nx; x1 = nx + o.w; y0 = ny; y1 = ny + o.h;
-    } else {
-      if (m.includes('l')) x0 = Math.min(cl(o.x + dx), x1 - MIN);
-      if (m.includes('r')) x1 = Math.max(cl(o.x + o.w + dx), x0 + MIN);
-      if (m.includes('t')) y0 = Math.min(cl(o.y + dy), y1 - MIN);
-      if (m.includes('b')) y1 = Math.max(cl(o.y + o.h + dy), y0 + MIN);
-    }
-    cropRect = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }; cropZeichne(); e.preventDefault();
+    if (cropDrag === null) return;
+    const p = pos(e); cropItem.quad[cropDrag] = [Math.min(1, Math.max(0, p.x)), Math.min(1, Math.max(0, p.y))];
+    cropZeichne(); e.preventDefault();
   };
   cv.onpointerup = cv.onpointercancel = () => { cropDrag = null; };
   cropZeichne();
   return cv;
 }
+// Vorschau des entzerrten und gefilterten Blatts (niedrige Aufloesung)
+function cropVorschau() {
+  const base = cropCv ? cropCv._base : gedrehtCanvas(cropBmp, cropItem.rot || 0, 900, false);
+  const [w, h] = zielGroesse(cropItem.quad, base.width, base.height, 900, 1.5);
+  const c = filterAnwenden(entzerre(base, cropItem.quad, w, h), cropItem.filter);
+  c.className = 'foto'; c.style.touchAction = 'auto';
+  return c;
+}
 function cropFertig() {
-  const full = cropRect.w > 0.99 && cropRect.h > 0.99;
-  cropItem.crop = full ? null : Object.assign({}, cropRect);
+  const q = cropItem.quad;
+  if (flaeche(q) < 0.04) { S.status = 'Die vier Ecken liegen zu eng zusammen. Ziehe sie an die Ecken des Blattes.'; S.statusArt = 'err'; render(); return; }
+  const V = [[0, 0], [1, 0], [1, 1], [0, 1]];
+  const voll = q.every(([x, y], i) => Math.abs(x - V[i][0]) < 0.05 && Math.abs(y - V[i][1]) < 0.05);
+  if (voll) cropItem.quad = null;
   if (!bilder.includes(cropItem)) bilder.push(cropItem);
   cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; S.status = ''; render();
 }
 function viewCrop() {
-  main.append(mk('h2', null, 'Foto zuschneiden'));
-  main.append(mk('p', { class: 'muted' }, 'Ziehe den Rahmen so, dass nur das Blatt mit Text drin ist (ohne Tischrand und Hände).'));
-  main.append(mk('div', { class: 'cropwrap' }, cropBaue()));
+  main.append(mk('h2', null, 'Blatt scannen'));
+  main.append(mk('p', { class: 'muted' }, cropVor
+    ? 'So sieht der Scan aus: gerade ausgerichtet, Schatten ausgeglichen. Passt es nicht, gehe zurück und verschiebe die Ecken.'
+    : 'Ziehe die vier blauen Punkte auf die Ecken des Blattes. Die App richtet das Blatt dann gerade aus und macht es wie ein Scanner besser lesbar.'));
+  if (cropVor) { let v = null; try { v = cropVorschau(); } catch (e) { v = mk('div', { class: 'err' }, 'Vorschau nicht möglich.'); } main.append(mk('div', { class: 'cropwrap' }, v)); }
+  else main.append(mk('div', { class: 'cropwrap' }, cropBaue()));
   main.append(mk('div', { class: 'row2' },
-    mk('button', { class: 'btn sek', onclick: () => { cropRect = { x: 0, y: 0, w: 1, h: 1 }; cropZeichne(); } }, 'Ganzes Bild'),
-    mk('button', { class: 'btn sek', onclick: () => { cropItem.rot = ((cropItem.rot || 0) + 1) % 4; cropRect = { x: 0, y: 0, w: 1, h: 1 }; render(); } }, 'Drehen 90°')));
-  main.append(mk('button', { class: 'btn', onclick: cropFertig }, 'Fertig'));
-  main.append(mk('button', { class: 'btn sek', onclick: () => { cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; render(); } }, 'Abbrechen'));
+    mk('button', { class: 'btn sek', onclick: () => { cropItem.quad = findeEcken(gedrehtCanvas(cropBmp, cropItem.rot || 0, 900, false)) || VOLL(); cropVor = false; render(); } }, 'Ecken automatisch'),
+    mk('button', { class: 'btn sek', onclick: () => { cropItem.quad = VOLL(); cropVor = false; render(); } }, 'Ganzes Bild')));
+  main.append(mk('div', { class: 'row2' },
+    mk('button', { class: 'btn sek', onclick: () => { cropItem.rot = ((cropItem.rot || 0) + 1) % 4; cropItem.quad = findeEcken(gedrehtCanvas(cropBmp, cropItem.rot, 900, false)) || VOLL(); cropVor = false; render(); } }, 'Drehen 90°'),
+    mk('button', { class: 'btn sek', onclick: () => { cropVor = !cropVor; render(); } }, cropVor ? 'Ecken ändern' : 'Vorschau')));
+  main.append(mk('b', null, 'Filter'));
+  main.append(mk('div', { class: 'row2 filt' }, [['scan', 'Scan (empfohlen)'], ['sw', 'Schwarz-Weiß'], ['orig', 'Original behalten']].map(([k, l]) =>
+    mk('button', { class: cropItem.filter === k ? 'btn' : 'btn sek', 'aria-pressed': cropItem.filter === k ? 'true' : 'false', onclick: () => { cropItem.filter = k; render(); } }, l))));
+  main.append(mk('button', { class: 'btn big', onclick: cropFertig }, 'Fertig'));
+  main.append(mk('button', { class: 'btn sek', onclick: () => { cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; S.status = ''; render(); } }, 'Abbrechen'));
+  const sb = statusBox(); if (sb) main.append(sb);
 }
 
 /* ---------- Auswertung (regelbasiert) ---------- */
@@ -622,7 +788,8 @@ function istGuterSatz(s, liste) {
   if (!ws) return false;
   const bw = ws.filter(w => /\p{L}/u.test(w));
   if (bw.length < (liste ? 3 : 4)) return false;
-  if (ENDE_SCHLECHT.has(bw[bw.length - 1].toLowerCase())) return false;
+  // Satz mit Endzeichen darf mit Verbzusatz enden ("... fängt das Licht ein.")
+  if (!endet && ENDE_SCHLECHT.has(bw[bw.length - 1].toLowerCase())) return false;
   if ((s.match(/\p{L}/gu) || []).length / s.replace(/\s/g, '').length < (liste ? 0.75 : 0.8)) return false;
   if (liste) return true;
   if (!endet && !BEGRIFF.test(s)) return bw.length >= 5 && hatVerb(bw);
@@ -903,7 +1070,7 @@ function viewStart() {
   const dis = S.busy;
   main.append(mk('p', { class: 'muted' }, 'Mach ein Foto von deinem Arbeitsblatt oder Heft. Die App liest den Text und erstellt Stichpunkte, Quizfragen und Karteikarten. Alles läuft auf deinem Handy, kostenlos und ohne Anmeldung.'));
   main.append(mk('div', { class: 'card tipps' }, mk('b', null, 'Tipps für ein gutes Foto'), mk('ul', null,
-    mk('li', null, 'Gerade von oben fotografieren, nicht schräg.'), mk('li', null, 'Gutes, gleichmäßiges Licht, kein Schatten auf dem Blatt.'),
+    mk('li', null, 'Das ganze Blatt aufnehmen. Danach richtet die App es wie ein Scanner gerade aus.'), mk('li', null, 'Gutes, gleichmäßiges Licht, kein Schatten auf dem Blatt.'),
     mk('li', null, 'Das Blatt soll das Bild füllen; scharf und nicht verwackelt.'))));
   main.append(mk('button', { class: 'btn big', disabled: dis, onclick: () => $('#cam').click() }, 'Foto aufnehmen'));
   main.append(mk('button', { class: 'btn sek', disabled: dis, onclick: () => $('#gal').click() }, 'Aus Galerie wählen'));
@@ -924,11 +1091,22 @@ function viewStart() {
 }
 
 // Foto-Bereich im Bestaetigungsschritt: Erkanntes ansehen, fehlende Stelle markieren und gezielt lesen
+// Schlecht lesbare Stellen einer Seite: einzelne unsichere Woerter, sonst ganze unsichere Zeile ({ Rechteck, e = Zeile })
+function schlechteStellen(sp) {
+  const out = [];
+  for (const e of sp.ps) {
+    if (e.neu) continue;
+    const bw = (e.wb || []).filter(w => w.bad);
+    if (bw.length) for (const w of bw) out.push({ x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1, e });
+    else if (!e.sicher) out.push({ x0: e.x0, y0: e.y0, x1: e.x1, y1: e.y1, e });
+  }
+  return out;
+}
 function fotoBox(ta) {
   const si = Math.min(S.selSeite || 0, S.seiten.length - 1), sp = S.seiten[si];
   const box = mk('div', { class: 'card' });
   box.append(mk('b', null, 'Fehlt etwas im Text?'));
-  box.append(mk('p', { class: 'muted' }, 'Tippe auf „Stelle markieren“ und ziehe mit dem Finger oder der Maus ein Rechteck um den fehlenden Text auf dem Foto. Er wird dann gezielt gelesen und im Text ergänzt. Grün = sicher erkannt, orange = unsicher, blau = von dir ergänzt.'));
+  box.append(mk('p', { class: 'muted' }, 'Tippe auf „Stelle markieren“ und ziehe mit dem Finger oder der Maus ein Rechteck um den fehlenden Text auf dem Foto. Er wird dann gezielt gelesen und im Text ergänzt. Rot = schlecht lesbar (antippen zum Nachbessern), grün = sicher erkannt, orange = unsicher, blau = von dir ergänzt.'));
   if (S.seiten.length > 1) box.append(mk('div', { class: 'row' }, S.seiten.map((_, i) => mk('button', { class: i === si ? 'btn' : 'btn sek', disabled: S.busy,
     onclick: () => { S.selSeite = i; S.sel = null; render(); } }, 'Seite ' + (i + 1)))));
   const scale = Math.min(1, 1100 / sp.cv.width), cv = mk('canvas', { class: 'foto' + (S.markieren ? ' mark' : ''), role: 'img', 'aria-label': 'Foto mit erkanntem Text' });
@@ -936,12 +1114,18 @@ function fotoBox(ta) {
   const base = document.createElement('canvas'); base.width = cv.width; base.height = cv.height;
   base.getContext('2d').drawImage(sp.cv, 0, 0, cv.width, cv.height);
   const g = cv.getContext('2d');
+  const schlecht = schlechteStellen(sp), nSchlecht = new Set(schlecht.map(b => b.e)).size;
   const zeichne = () => {
     g.clearRect(0, 0, cv.width, cv.height); g.drawImage(base, 0, 0);
     g.lineWidth = 2;
     for (const e of sp.ps) {
       g.strokeStyle = e.neu ? '#1d4ed8' : e.sicher ? '#16a34a' : '#f97316'; g.lineWidth = e.neu ? 3 : 2;
       g.strokeRect(e.x0 * scale, e.y0 * scale, (e.x1 - e.x0) * scale, (e.y1 - e.y0) * scale);
+    }
+    for (const b of schlecht) {
+      const x = b.x0 * scale - 2, y = b.y0 * scale - 2, w = (b.x1 - b.x0) * scale + 4, h = (b.y1 - b.y0) * scale + 4;
+      g.fillStyle = 'rgba(220,38,38,.28)'; g.fillRect(x, y, w, h);
+      g.strokeStyle = '#dc2626'; g.lineWidth = 2.5; g.strokeRect(x, y, w, h);
     }
     const s = S.sel;
     if (s) {
@@ -969,6 +1153,22 @@ function fotoBox(ta) {
     if (!start) return; start = null;
     const s = S.sel; if (s && ((s.x1 - s.x0) * cv.width < 12 || (s.y1 - s.y0) * cv.height < 8)) S.sel = null;
     zeichne(); zeigeAktion();
+  };
+  box.append(mk('div', { class: nSchlecht ? 'note' : 'muted', role: 'status' }, nSchlecht
+    ? (nSchlecht === 1 ? '1 Stelle ist' : nSchlecht + ' Stellen sind') + ' schlecht lesbar (rot) – antippen zum Nachbessern.'
+    : 'Alles gut lesbar. Fehlt trotzdem etwas, markiere die Stelle unten.'));
+  // Antippen einer roten Stelle: ganze Zeile als Auswahl setzen, dann "lesen und einfügen" oder selbst eintippen
+  cv.onclick = (ev) => {
+    if (S.markieren || S.busy || !schlecht.length) return;
+    const bb = cv.getBoundingClientRect(), px = (ev.clientX - bb.left) / bb.width * sp.cv.width, py = (ev.clientY - bb.top) / bb.height * sp.cv.height;
+    const tol = 14 / scale;
+    const hit = schlecht.find(b => px >= b.x0 - tol && px <= b.x1 + tol && py >= b.y0 - tol && py <= b.y1 + tol);
+    if (!hit) return;
+    const e = hit.e, h = e.y1 - e.y0, W = sp.cv.width, H = sp.cv.height;
+    S.sel = { x0: Math.max(0, (e.x0 - 8) / W), y0: Math.max(0, (e.y0 - h * 0.15) / H), x1: Math.min(1, (e.x1 + 8) / W), y1: Math.min(1, (e.y1 + h * 0.15) / H) };
+    zeichne(); zeigeAktion();
+    fb.textContent = 'Stelle ausgewählt. Tippe unten auf „Diese Stelle lesen und einfügen“ oder tippe den Text selbst ein.';
+    aktion.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   };
   box.append(cv, bMark);
 
@@ -1237,7 +1437,7 @@ function dateien(e) {
   S.status = '';
   if (!fs.length) { render(); return; }
   if (bilder.length >= 8) { S.status = 'Maximal 8 Seiten.'; S.statusArt = 'err'; render(); return; }
-  cropStart({ file: fs[0], rot: 0, crop: null });
+  cropStart({ file: fs[0], rot: 0, quad: null, filter: 'scan' });
 }
 $('#cam').addEventListener('change', dateien);
 $('#gal').addEventListener('change', dateien);
