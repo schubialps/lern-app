@@ -15,7 +15,7 @@ const norm = (s) => window.LA.norm(s);
 const zf = (n) => String(Math.round(n * 1e6) / 1e6).replace('.', ',').replace('-', '\u2212');
 
 const L = { schule: null, klasse: null, fach: null, thema: null, tab: 'a', sess: null, mt: null, richt: 'hin', zeigen: false, nurNeu: false,
-  eigen: false, neu: false, delE: null, msg: '', form: { titel: '', text: '' }, sicher: false };
+  eigen: false, neu: false, vok: null, delE: null, msg: '', form: { titel: '', text: '' }, sicher: false };
 
 /* ---------- Themen ---------- */
 const schulart = (id) => window.LEHRPLAN.schularten.find(s => s.id === id);
@@ -245,6 +245,190 @@ function viewThema(main, t) {
   }
 }
 
+
+/* ---------- Vokabeln fotografieren: Zeilen aus OCR-Woertern -> Vokabelpaare ---------- */
+const IPA_ZEICHEN = /[əɪʊɒʃʒθðŋˈˌæɔɑʌɛɜɐɡ]|ː/;
+const DE_ART = /^(?:der|die|das|ein|eine|einen|dem|den)\s/i;
+const EN_ART = /^(?:to|the|a|an)\s/i;
+function istIpa(t) { return IPA_ZEICHEN.test(t); }
+// Lautschrift [..] /../ aus Woertern entfernen (auch ueber mehrere Woerter hinweg)
+function ohneLautschrift(ws) {
+  const out = [];
+  let drin = null;
+  for (const w of ws) {
+    const t = w.text;
+    if (drin) { if (t.endsWith(drin)) drin = null; continue; }
+    if (/^\[/.test(t)) { if (!/\]$/.test(t) || t.length === 1) drin = ']'; continue; }
+    if (/^\/[^\s\/]/.test(t) && (istIpa(t) || t.length > 2)) { if (!/.\/$/.test(t)) drin = '/'; continue; }
+    if (istIpa(t) && t.replace(/[^\p{L}]/gu, '').length <= 12) continue;
+    out.push(w);
+  }
+  return out;
+}
+const SEP_WORT = /^(?:=|-|–|—|:|\||→|->|=>|~)$/;
+function bereinige(s) {
+  return String(s).replace(/^[\s\d]{0,4}[.)]\s+/, '').replace(/^[•·*▪●○■»>\-–—]+\s*/, '').replace(/[\s=:|;,]+$/, '').replace(/\s+/g, ' ').trim();
+}
+function deWert(s) {
+  let p = 0;
+  const t = String(s).trim();
+  p += (t.match(/[äöüÄÖÜß]/g) || []).length * 2;
+  if (DE_ART.test(t)) p += 2;
+  if (/\((?:Pl|pl|Sg)\.?\)|\bsich\b|\bjdn\b|\bjdm\b|\betw\b/.test(t)) p += 2;
+  if (/^\p{Lu}\p{Ll}+$/u.test(t) && !/^(?:I|English|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|January|February|March|April|May|June|July|August|September|October|November|December)$/.test(t)) p += 1;
+  return p;
+}
+function enWert(s) {
+  let p = 0;
+  const t = String(s).trim();
+  if (EN_ART.test(t)) p += 2;
+  if (/\b(?:sb|sth|oneself|someone|something)\b/i.test(t)) p += 2;
+  if (/^[a-z][a-z' -]*$/.test(t) && !/[äöüß]/.test(t)) p += 0.5;
+  if (/(?:ough|th|ck|ght|oo|ee)/i.test(t)) p += 0.5;
+  return p;
+}
+// zeilen: [{ words: [{ text, x0, x1, conf }] }], seitenBreite: Pixelbreite der Seite
+function parseVokabeln(zeilen, seitenBreite) {
+  const paare = [], kopf = [];
+  const roh = [];
+  for (const z of zeilen) {
+    const ws = ohneLautschrift((z.words || []).filter(w => w && String(w.text).trim()).map(w => ({ text: String(w.text).trim(), x0: w.x0, x1: w.x1, conf: w.conf == null ? 100 : w.conf })))
+      .sort((a, b) => a.x0 - b.x0);
+    if (ws.length) roh.push(ws);
+  }
+  // mittlere Zeichenbreite
+  let sb = 0, sl = 0;
+  for (const ws of roh) for (const w of ws) { sb += Math.max(1, w.x1 - w.x0); sl += Math.max(1, w.text.length); }
+  const cw = sl ? sb / sl : 10, schwelle = Math.max(2.4 * cw, (seitenBreite || 0) * 0.025);
+  // 1. Durchgang: explizite Trenner und Luecken
+  const teile = roh.map(ws => {
+    // Trennwort
+    for (let i = 1; i < ws.length; i++) if (SEP_WORT.test(ws[i].text)) return { ws, l: ws.slice(0, i), r: ws.slice(i + 1), art: 'sep' };
+    for (let i = 0; i < ws.length; i++) {
+      const m = ws[i].text.match(/^(.+?)=(.*)$/);
+      if (m) {
+        const l = ws.slice(0, i).concat([Object.assign({}, ws[i], { text: m[1] })]);
+        const r = (m[2] ? [Object.assign({}, ws[i], { text: m[2] })] : []).concat(ws.slice(i + 1));
+        if (r.length) return { ws, l, r, art: 'sep' };
+      }
+      const d = ws[i].text.match(/^(\D.*):$/); // "dog: Hund"
+      if (d && i < ws.length - 1) return { ws, l: ws.slice(0, i).concat([Object.assign({}, ws[i], { text: d[1] })]), r: ws.slice(i + 1), art: 'sep' };
+    }
+    // Luecken (zwei oder mehr Spalten)
+    const cuts = [];
+    for (let i = 1; i < ws.length; i++) if (ws[i].x0 - ws[i - 1].x1 >= schwelle) cuts.push(i);
+    if (cuts.length) {
+      const seg = []; let a = 0;
+      for (const c of cuts.concat([ws.length])) { seg.push(ws.slice(a, c)); a = c; }
+      const l = seg[0], r = seg[seg.length - 1];
+      return { ws, l, r, art: 'gap', x: r[0].x0 };
+    }
+    return { ws, l: null, r: null, art: 'keine' };
+  });
+  // 2. Durchgang: Spaltenposition auf Zeilen ohne erkennbare Luecke anwenden
+  const xs = teile.filter(t => t.art === 'gap').map(t => t.x).sort((a, b) => a - b);
+  if (xs.length >= 2) {
+    const colX = xs[Math.floor(xs.length / 2)];
+    for (const t of teile) {
+      if (t.art !== 'keine' || t.ws.length < 2) continue;
+      const idx = t.ws.findIndex((w, i) => i > 0 && Math.abs(w.x0 - colX) <= 1.5 * cw);
+      if (idx > 0) { t.l = t.ws.slice(0, idx); t.r = t.ws.slice(idx); t.art = 'gap'; }
+    }
+  }
+  const conv = (ws) => ({ text: bereinige(ws.map(w => w.text).join(' ')), conf: ws.length ? Math.min.apply(null, ws.map(w => w.conf)) : 0 });
+  const KOPF = /^(?:unit|vocabulary|vocab|lesson|chapter|module|topic|words|wordlist|word list|page|seite|starter|kapitel|vokabeln|englisch|deutsch|english|german|wörter)\b/i;
+  for (const t of teile) {
+    if (t.art === 'keine' || !t.l || !t.r || !t.l.length || !t.r.length) {
+      const txt = bereinige(t.ws.map(w => w.text).join(' '));
+      if (!txt) continue;
+      if (!/\p{L}/u.test(txt)) continue; // nur Zahlen/Symbole (Seitenzahl)
+      if (KOPF.test(txt) || (!paare.length && t.ws.length <= 6)) { if (kopf.length < 3) kopf.push(txt); continue; }
+      paare.push({ l: txt, r: '', bad: true });
+      continue;
+    }
+    const a = conv(t.l), b = conv(t.r);
+    if (!a.text && !b.text) continue;
+    // Kopfzeile wie "English - Deutsch"
+    if (/^(?:unit|page|seite|lesson|chapter|module|kapitel)\b/i.test(a.text)) { if (kopf.length < 3) kopf.push(t.ws.map(w => w.text).join(' ')); continue; }
+    if (/^(?:englisch|english)$/i.test(a.text) && /^(?:deutsch|german)$/i.test(b.text)) continue;
+    const bad = !a.text || !b.text || a.conf < 55 || b.conf < 55 || /[^\p{L}\d\s'’.,;:!?()\/\-–&äöüÄÖÜß]/u.test(a.text + b.text) || a.text.replace(/[^\p{L}]/gu, '').length < 1 || b.text.replace(/[^\p{L}]/gu, '').length < 1;
+    paare.push({ l: a.text, r: b.text, bad });
+  }
+  // Richtung: Deutsch links? dann tauschen
+  let sc = 0;
+  for (const p of paare) if (p.l && p.r) sc += (deWert(p.l) - enWert(p.l)) - (deWert(p.r) - enWert(p.r));
+  const getauscht = sc > 0;
+  if (getauscht) for (const p of paare) { const x = p.l; p.l = p.r; p.r = x; }
+  let titel = kopf.find(k => /\p{L}/u.test(k) && k.length <= 40) || '';
+  if (!titel) { const d = new Date(); titel = 'Vokabeln ' + d.getDate() + '.' + (d.getMonth() + 1) + '.' + d.getFullYear(); }
+  return { titel, paare, getauscht };
+}
+
+/* Prueffenster: Ergebnis des Fotos */
+function vokErgebnis(res, hinweis) {
+  L.vok = { titel: res.titel, rows: res.paare.map(p => Object.assign({}, p)), ziel: 'neu', getauscht: res.getauscht, hinweis: hinweis || '', fehler: '' };
+  L.thema = null; L.sess = null; L.eigen = true; L.neu = false;
+  window.LA.S.view = 'lehr'; rer();
+}
+function vokSpeichern(abfragen) {
+  const v = L.vok;
+  const rows = v.rows.filter(r => r.l.trim() && r.r.trim());
+  if (rows.length < 2) { v.fehler = 'Bitte mindestens zwei vollständige Zeilen (Englisch und Deutsch) behalten.'; rer(); return; }
+  const paare = rows.map(r => [r.l.trim(), r.r.trim()]);
+  let id;
+  const ex = v.ziel !== 'neu' ? E.find(x => x.id === v.ziel) : null;
+  if (ex) {
+    const have = new Set(ex.paare.map(p => norm(p[0]) + '|' + norm(p[1])));
+    paare.forEach(p => { if (!have.has(norm(p[0]) + '|' + norm(p[1]))) ex.paare.push(p); });
+    id = ex.id;
+  } else {
+    id = 'e' + Date.now().toString(36);
+    E.push({ id, titel: v.titel.trim() || 'Meine Liste', paare });
+  }
+  sE();
+  L.vok = null;
+  if (abfragen) { const t = eigeneThemen().find(x => x.id === id); L.eigen = true; L.thema = t; L.tab = 'a'; L.zeigen = false; L.sicher = false; L.msg = 'Liste gespeichert. Los geht\'s mit dem Abfragen.'; }
+  else L.eigen = true;
+  rer();
+}
+function viewVokPruef(main) {
+  const v = L.vok;
+  main.append(mk('h2', null, 'Vokabeln prüfen'));
+  const nBad = v.rows.filter(r => r.bad).length;
+  main.append(mk('p', { class: 'muted' }, v.rows.length + ' Zeilen erkannt.' + (nBad ? ' ' + nBad + ' rot markierte Zeilen sind unsicher gelesen, bitte prüfen.' : '') + (v.getauscht ? ' Die Spalten wurden getauscht, weil links Deutsch stand.' : '')));
+  if (v.hinweis) main.append(mk('div', { class: 'note' }, v.hinweis));
+  if (!v.rows.length) main.append(mk('div', { class: 'err', role: 'alert' }, 'Es wurden keine Vokabeln erkannt. Fotografiere die Liste gerade und mit gutem Licht noch einmal, oder füge unten Zeilen hinzu.'));
+  const ti = mk('input', { type: 'text', 'aria-label': 'Name der Liste', value: v.titel, placeholder: 'Name der Liste' });
+  ti.oninput = () => { v.titel = ti.value; };
+  const sel = mk('select', { 'aria-label': 'Speichern in', style: 'width:100%;font:inherit;font-size:16px;padding:10px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink)' },
+    mk('option', { value: 'neu' }, 'Neue Liste'), E.map(l => mk('option', { value: l.id }, 'Zu bestehender Liste: ' + l.titel)));
+  sel.value = v.ziel; sel.onchange = () => { v.ziel = sel.value; };
+  main.append(mk('div', { class: 'card' }, mk('b', null, 'Name der Liste'), ti, mk('div', { style: 'height:8px' }), mk('b', null, 'Speichern in'), sel));
+  const tab = mk('div', { class: 'card' });
+  tab.append(mk('div', { style: 'display:grid;grid-template-columns:1fr 1fr 40px;gap:6px;font-weight:600;margin-bottom:6px' }, mk('div', null, 'Englisch'), mk('div', null, 'Deutsch'), mk('div')));
+  v.rows.forEach((r, i) => {
+    const mkIn = (key, lab) => {
+      const inp = mk('input', { type: 'text', value: r[key], 'aria-label': lab + ', Zeile ' + (i + 1), autocomplete: 'off', autocapitalize: 'off' });
+      if (r.bad) inp.style.cssText = 'border-color:#b91c1c;background:#fee2e2;color:#7f1d1d';
+      inp.oninput = () => { r[key] = inp.value; };
+      return inp;
+    };
+    tab.append(mk('div', { style: 'display:grid;grid-template-columns:1fr 1fr 40px;gap:6px;margin-bottom:6px' }, mkIn('l', 'Englisch'), mkIn('r', 'Deutsch'),
+      mk('button', { 'aria-label': 'Zeile ' + (i + 1) + ' löschen', style: 'min-height:40px', onclick: () => { v.rows.splice(i, 1); rer(); } }, '✕')));
+  });
+  main.append(tab);
+  main.append(mk('div', { class: 'row2' },
+    mk('button', { class: 'btn sek', onclick: () => { v.rows.push({ l: '', r: '', bad: false }); rer(); } }, 'Zeile hinzufügen'),
+    mk('button', { class: 'btn sek', onclick: () => { v.rows.forEach(r => { const x = r.l; r.l = r.r; r.r = x; }); v.getauscht = !v.getauscht; rer(); } }, 'Spalten tauschen')));
+  if (v.fehler) main.append(mk('div', { class: 'err', role: 'alert' }, v.fehler));
+  main.append(mk('button', { class: 'btn big', onclick: () => vokSpeichern(true) }, 'Speichern und jetzt abfragen'),
+    mk('button', { class: 'btn sek', onclick: () => vokSpeichern(false) }, 'Nur speichern'),
+    mk('button', { class: 'btn sek', onclick: () => { L.vok = null; rer(); } }, 'Verwerfen'));
+}
+function vokKnoepfe(main) {
+  main.append(mk('button', { class: 'btn big', onclick: () => window.LA.vokFoto('kamera') }, 'Vokabeln fotografieren'),
+    mk('button', { class: 'btn sek', onclick: () => window.LA.vokFoto('galerie') }, 'Vokabelfoto aus Galerie wählen'));
+}
 /* ---------- Auswahl ---------- */
 function auswahlKarte(t, onclick) {
   const p = pct(t);
@@ -269,7 +453,8 @@ function viewEigen(main) {
       mk('button', { class: 'btn sek', onclick: () => { L.form = { titel: ti.value, text: ta.value }; L.neu = false; rer(); } }, 'Abbrechen')));
     return;
   }
-  main.append(mk('button', { class: 'btn', onclick: () => { L.neu = true; rer(); } }, 'Neue Liste anlegen'));
+  vokKnoepfe(main);
+  main.append(mk('button', { class: 'btn sek', onclick: () => { L.neu = true; rer(); } }, 'Neue Liste von Hand anlegen'));
   const ls = eigeneThemen();
   if (!ls.length) main.append(mk('div', { class: 'card muted' }, 'Noch keine eigene Liste. Tippe deine Vokabeln aus dem Schulbuch ein und übe sie wie alle anderen Themen.'));
   ls.forEach(t => {
@@ -283,7 +468,8 @@ function viewStufen(main) {
   if (!L.schule) {
     main.append(mk('h2', null, 'Lernen nach Lehrplan'), mk('p', { class: 'muted' }, 'Wähle deine Schulart, Klasse, Fach und Thema. Die Themen orientieren sich am LehrplanPLUS in Bayern.'));
     window.LEHRPLAN.schularten.forEach(s => main.append(mk('button', { class: 'opt', disabled: !!s.bald, onclick: () => { L.schule = s.id; rer(); } }, s.name + (s.bald ? ' (kommt bald)' : ''))));
-    main.append(mk('h2', null, 'Eigene Vokabeln'), mk('button', { class: 'opt', onclick: () => { L.eigen = true; rer(); } }, 'Eigene Vokabellisten (' + E.length + ')'));
+    main.append(mk('h2', null, 'Eigene Vokabeln')); vokKnoepfe(main);
+    main.append(mk('button', { class: 'opt', onclick: () => { L.eigen = true; rer(); } }, 'Eigene Vokabellisten (' + E.length + ')'));
     return;
   }
   const sa = schulart(L.schule);
@@ -301,6 +487,7 @@ function viewStufen(main) {
     return;
   }
   main.append(mk('h2', null, L.fach + ', ' + L.klasse + '. Klasse'));
+  if (L.fach === 'Englisch') vokKnoepfe(main);
   const ts = themen(L.schule, L.klasse, L.fach);
   if (!ts.length) { main.append(mk('div', { class: 'card' }, 'Für dieses Fach und diese Klasse kommen die Themen bald. Probiere eine andere Klasse oder ein anderes Fach.')); return; }
   main.append(mk('div', { class: 'muted' }, 'Welches Thema?'));
@@ -310,6 +497,7 @@ function viewStufen(main) {
 function zurueck() {
   if (L.sess) L.sess = null;
   else if (L.thema) { L.thema = null; L.mt = null; L.msg = ''; }
+  else if (L.vok) L.vok = null;
   else if (L.neu) L.neu = false;
   else if (L.eigen) L.eigen = false;
   else if (L.fach) L.fach = null;
@@ -319,12 +507,13 @@ function zurueck() {
   rer();
 }
 function view(main) {
-  const root = !L.sess && !L.thema && !L.neu && !L.eigen && !L.schule;
+  const root = !L.sess && !L.thema && !L.vok && !L.neu && !L.eigen && !L.schule;
   main.append(mk('button', { class: 'zurueck', style: 'min-height:40px;margin-top:6px', onclick: zurueck }, root ? '‹ Zur Startseite' : '‹ Zurück'));
   if (L.sess) viewSess(main);
+  else if (L.vok) viewVokPruef(main);
   else if (L.thema) viewThema(main, L.thema);
   else if (L.eigen) viewEigen(main);
   else viewStufen(main);
 }
-window.LERNEN = { view };
+window.LERNEN = { view, parseVokabeln, vokErgebnis };
 })();

@@ -361,6 +361,7 @@ async function erkenneSeite(w, cv) {
   return { paras, conf: Math.max(conf, b.conf) };
 }
 async function texterkennung() {
+  if (S.vokModus) return vokTexterkennung();
   if (S.busy || !bilder.length) return;
   S.busy = true; S.status = ''; S.hinweis = ''; setP(0, 'Texterkennung wird geladen …'); render();
   try {
@@ -390,6 +391,65 @@ async function texterkennung() {
   quiet = false; S.busy = false; render();
 }
 
+/* ---------- Vokabelfoto: Texterkennung Englisch + Deutsch, Woerter mit Positionen ---------- */
+let vokWorkerP = null;
+function holeVokWorker() {
+  if (!vokWorkerP) {
+    vokWorkerP = (async () => {
+      await ladeTesseract();
+      const w = await window.Tesseract.createWorker(['eng', 'deu'], 1, { logger });
+      await w.setParameters({ tessedit_pageseg_mode: '6', preserve_interword_spaces: '1' });
+      return w;
+    })();
+    vokWorkerP.catch(() => { vokWorkerP = null; });
+  }
+  return vokWorkerP;
+}
+// Alle Woerter einer Seite nach Zeilen (y-Position) gruppieren: [{ words: [{text,x0,x1,conf}] }]
+function vokZeilen(data) {
+  const ws = [];
+  for (const lines of zeilenAusErgebnis(data)) for (const ln of lines) for (const w of (ln.words || [])) {
+    if (!w || typeof w.text !== 'string' || !w.text.trim() || !w.bbox) continue;
+    ws.push({ text: w.text.trim(), x0: w.bbox.x0, x1: w.bbox.x1, y0: w.bbox.y0, y1: w.bbox.y1, conf: w.confidence == null ? 100 : w.confidence });
+  }
+  ws.sort((a, b) => (a.y0 + a.y1) - (b.y0 + b.y1));
+  const rows = [];
+  for (const w of ws) {
+    const yc = (w.y0 + w.y1) / 2, h = Math.max(1, w.y1 - w.y0), r = rows[rows.length - 1];
+    if (r && Math.abs(yc - r.yc) < 0.55 * Math.max(r.h, h)) { r.words.push(w); r.yc = (r.yc * (r.words.length - 1) + yc) / r.words.length; r.h = Math.max(r.h, h); }
+    else rows.push({ words: [w], yc, h });
+  }
+  return rows.map(r => ({ words: r.words.sort((a, b) => a.x0 - b.x0) }));
+}
+async function vokTexterkennung() {
+  if (S.busy || !bilder.length) return;
+  S.busy = true; S.status = ''; setP(0, 'Texterkennung wird geladen …'); render();
+  try {
+    const w = await holeVokWorker();
+    curN = bilder.length; curOff = 0; curSpan = 0.9;
+    const alle = [];
+    let titel = '';
+    for (curIdx = 0; curIdx < curN; curIdx++) {
+      setP(curIdx / curN, 'Seite ' + (curIdx + 1) + ' von ' + curN + ' wird vorbereitet …');
+      const cv = await bildVorbereiten(bilder[curIdx]);
+      const data = (await w.recognize(cv, {}, { blocks: true, text: true })).data || {};
+      const res = window.LERNEN.parseVokabeln(vokZeilen(data), cv.width);
+      if (!titel && !/^Vokabeln \d/.test(res.titel)) titel = res.titel;
+      alle.push(res);
+    }
+    const paare = [].concat(...alle.map(r => r.paare));
+    const res = { titel: titel || alle[0].titel, paare, getauscht: alle.some(r => r.getauscht) };
+    bilder = []; S.vokModus = false; S.busy = false; S.status = '';
+    window.LERNEN.vokErgebnis(res, paare.length ? '' : '');
+    return;
+  } catch (e) { S.status = (e && e.message) || 'Texterkennung fehlgeschlagen.'; S.statusArt = 'err'; }
+  S.busy = false; render();
+}
+function vokFoto(art) {
+  if (S.busy) return;
+  bilder = []; S.vokModus = true; S.status = '';
+  if (art === 'galerie') $('#gal').click(); else { kamZurueck = false; kameraStart(); }
+}
 /* ---------- Schlecht lesbare Schrift nachbessern ---------- */
 function schaerfe(c) {
   const W = c.width, H = c.height, g = c.getContext('2d', { willReadFrequently: true }), d = g.getImageData(0, 0, W, H), p = d.data, o = new Uint8ClampedArray(p);
@@ -683,7 +743,9 @@ function cropVerlassen(ok) {
       const t = filterAnwenden(entzerre(sm, q, tw, th), cropItem.filter || 'scan'); t.className = 'kthumbimg'; cropItem._thumb = t;
     } catch (e) { cropItem._thumb = null; }
   }
-  cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; S.status = ''; render();
+  cropItem = null; cropBmp = null; cropCv = null; S.view = 'start'; S.status = '';
+  if (S.vokModus && !bilder.length && !kamZurueck) { S.vokModus = false; S.view = 'lehr'; }
+  render();
   if (kamZurueck) kameraZuruecknehmen();
 }
 function cropFertig() {
@@ -693,7 +755,9 @@ function cropFertig() {
   const voll = q.every(([x, y], i) => Math.abs(x - V[i][0]) < 0.05 && Math.abs(y - V[i][1]) < 0.05);
   if (voll) cropItem.quad = null;
   if (!bilder.includes(cropItem)) bilder.push(cropItem);
+  const vk = S.vokModus && !kamZurueck;
   cropVerlassen(true);
+  if (vk) texterkennung();
 }
 function viewCrop() {
   main.append(mk('h2', null, 'Blatt scannen'));
@@ -829,7 +893,7 @@ async function kameraStart() {
   };
   modeBtn.onclick = () => { k.auto = !k.auto; modeBtn.textContent = k.auto ? 'Auto' : 'Manuell'; k.ref = null; k.sperre = Date.now() + 800; };
   shutter.onclick = () => aufnehmen(!!k.quad);
-  close.onclick = () => { kameraStop(); S.view = 'start'; render(); };
+  close.onclick = () => { kameraStop(); if (S.vokModus) { S.vokModus = false; bilder = []; S.view = 'lehr'; } else S.view = 'start'; render(); };
   fertig.onclick = () => { kameraStop(); S.view = 'start'; S.status = ''; render(); if (bilder.length) texterkennung(); };
   thumb.onclick = () => { const b = bilder[bilder.length - 1]; if (!b) return; kameraStop(); kamZurueck = true; cropStart(b); };
   video.addEventListener('loadedmetadata', layout);
@@ -1463,6 +1527,8 @@ const statusBox = () => S.status ? mk('div', { class: S.statusArt === 'err' ? 'e
 
 function viewStart() {
   const dis = S.busy;
+  if (!bilder.length && !S.busy) S.vokModus = false;
+  if (S.vokModus) main.append(mk('div', { class: 'note' }, 'Vokabel-Modus: Die Seiten werden als Vokabelliste gelesen (Englisch und Deutsch).'));
   main.append(mk('p', { class: 'muted' }, 'Mach ein Foto von deinem Arbeitsblatt oder Heft. Die App liest den Text und erstellt Stichpunkte, Quizfragen und Karteikarten. Alles läuft auf deinem Handy, kostenlos und ohne Anmeldung.'));
   main.append(mk('div', { class: 'card tipps' }, mk('b', null, 'Tipps für ein gutes Foto'), mk('ul', null,
     mk('li', null, 'Kamera über das ganze Blatt halten. Die App erkennt die Kanten, löst von selbst aus und richtet das Blatt wie ein Scanner gerade aus.'), mk('li', null, 'Gutes, gleichmäßiges Licht, kein Schatten auf dem Blatt.'),
@@ -1853,7 +1919,7 @@ function dateien(e) {
 }
 $('#cam').addEventListener('change', dateien);
 $('#gal').addEventListener('change', dateien);
-window.LA = { mk, S, render: () => render(), mischen, pruefe, norm };
+window.LA = { mk, S, render: () => render(), mischen, pruefe, norm, vokFoto };
 lade();
 render();
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
